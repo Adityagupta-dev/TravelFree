@@ -1,0 +1,451 @@
+import logging
+
+import pytest
+
+from app import trip_planning
+from app.fuel import SequentialFuelPlan
+from app.places import OSMPlace, OverpassUnavailableError
+from app.routing import RouteTableResult, RouteTableWaypoint, RoutingUnavailableError
+from app.schemas import TripPlanRequest
+
+
+GEOMETRY = {
+    "type": "LineString",
+    "coordinates": [[72.8777, 19.0760], [73.8278, 15.4909]],
+}
+ROUTE = {
+    "distance_km": 541.0,
+    "duration_minutes": 500.0,
+    "duration_seconds": 30000.0,
+    "geometry": GEOMETRY,
+    "waypoints": [
+        {"location": [72.878, 19.076], "distance": 20.0},
+        {"location": [73.828, 15.491], "distance": 30.0},
+    ],
+}
+
+
+def request() -> TripPlanRequest:
+    return TripPlanRequest(
+        origin="Mumbai",
+        destination="Panaji",
+        vehicle={
+            "mileage_kmpl": 20,
+            "tank_capacity_l": 50,
+            "current_fuel_l": 10,
+        },
+    )
+
+
+def station(osm_id: int, fraction: float, *, offset: float = 0.0) -> OSMPlace:
+    lon = 72.8777 + (73.8278 - 72.8777) * fraction
+    lat = 19.0760 + (15.4909 - 19.0760) * fraction
+    return OSMPlace(
+        stop_id=f"node/{osm_id}",
+        osm_type="node",
+        osm_id=osm_id,
+        name=f"Fuel {osm_id}",
+        category="fuel",
+        latitude=lat + offset,
+        longitude=lon,
+        tags={"amenity": "fuel"},
+    )
+
+
+def table_for_request(coordinates, sources, destinations, *, null_stations=(), null_pairs=()):
+    station_count = len(coordinates) - 2
+    distances = [[None for _ in destinations] for _ in sources]
+    durations = [[None for _ in destinations] for _ in sources]
+
+    for source_row, source_index in enumerate(sources):
+        for destination_column, destination_index in enumerate(destinations):
+            if source_index == 0 and 1 <= destination_index <= station_count:
+                station_index = destination_index
+                distances[source_row][destination_column] = (
+                    None if station_index in null_stations else 250.0
+                )
+                durations[source_row][destination_column] = (
+                    None if station_index in null_stations else 15000.0
+                )
+            elif source_index == 0 and destination_index == station_count + 1:
+                distances[source_row][destination_column] = 541.0
+                durations[source_row][destination_column] = 30000.0
+            elif 1 <= source_index <= station_count and destination_index == station_count + 1:
+                distances[source_row][destination_column] = (
+                    None if source_index in null_stations else 295.0
+                )
+                durations[source_row][destination_column] = (
+                    None if source_index in null_stations else 15200.0
+                )
+            elif 1 <= source_index <= station_count and 1 <= destination_index <= station_count:
+                pair = (source_index, destination_index)
+                if source_index < destination_index and pair not in null_pairs:
+                    distances[source_row][destination_column] = 250.0
+                    durations[source_row][destination_column] = 15000.0
+                elif source_index == destination_index:
+                    distances[source_row][destination_column] = 0.0
+                    durations[source_row][destination_column] = 0.0
+
+    source_waypoints = tuple(
+        RouteTableWaypoint(tuple(coordinates[index]), 0.0) for index in sources
+    )
+    destination_waypoints = tuple(
+        RouteTableWaypoint(tuple(coordinates[index]), 0.0) for index in destinations
+    )
+    return RouteTableResult(
+        distances_km=tuple(tuple(row) for row in distances),
+        durations_seconds=tuple(tuple(row) for row in durations),
+        sources=source_waypoints,
+        destinations=destination_waypoints,
+    )
+
+
+async def setup_mocks(monkeypatch, places, table_call=None):
+    monkeypatch.setattr(trip_planning, "get_route", lambda *_: _return(ROUTE))
+    monkeypatch.setattr(trip_planning, "discover_places", lambda *_: _return(places))
+
+    async def default_table(coordinates, sources, destinations):
+        return table_for_request(coordinates, sources, destinations)
+
+    monkeypatch.setattr(
+        trip_planning,
+        "get_route_table",
+        table_call or default_table,
+    )
+
+
+async def _return(value):
+    return value
+
+
+@pytest.mark.asyncio
+async def test_successful_orchestration_builds_candidates_and_measures_adjacent_pair(monkeypatch):
+    places = [station(1, 0.3), station(2, 0.7)]
+    await setup_mocks(monkeypatch, places)
+    captured = {}
+
+    def fake_planner(**kwargs):
+        captured.update(kwargs)
+        return SequentialFuelPlan((), ())
+
+    monkeypatch.setattr(trip_planning, "plan_fuel_stops", fake_planner)
+    result = await trip_planning.plan_trip(request())
+
+    assert result.evaluated_station_ids == ("node/1", "node/2")
+    assert len(captured["station_candidates"]) == 2
+    assert captured["station_candidates"][0].corridor_eligible is True
+    assert captured["station_candidates"][0].origin_to_station_driving_distance_km == 250
+    assert captured["station_candidates"][0].station_to_destination_driving_distance_km == 295
+    assert captured["station_candidates"][0].detour_distance_km == 4
+    assert captured["station_candidates"][0].detour_duration_seconds == 200
+    assert captured["station_to_station_distances_km"] == {("node/1", "node/2"): 250}
+
+
+@pytest.mark.asyncio
+async def test_performance_logs_include_stage_timings_and_osrm_request_counts(monkeypatch, caplog):
+    await setup_mocks(monkeypatch, [station(1, 0.5)])
+
+    geo_logger = logging.getLogger("app.geo")
+    prior_geo_level = geo_logger.level
+    geo_logger.setLevel(logging.INFO)
+    geo_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.INFO, logger=trip_planning.__name__):
+            await trip_planning.plan_trip(request())
+    finally:
+        geo_logger.removeHandler(caplog.handler)
+        geo_logger.setLevel(prior_geo_level)
+
+    messages = [record.getMessage() for record in caplog.records]
+    for stage in (
+        "original_route_retrieval",
+        "overpass_discovery",
+        "geojson_to_linestring",
+        "route_projection",
+        "corridor_creation",
+        "place_projection",
+        "spatial_filtering",
+        "route_progress_calculation",
+        "fuel_station_table_request",
+        "fuel_station_matrix_evaluations",
+        "station_to_station_matrix_mapping",
+        "fuel_planner_execution",
+    ):
+        stage_logs = [message for message in messages if f"stage={stage} " in message]
+        assert stage_logs
+        assert all("duration_seconds=" in message for message in stage_logs)
+
+    geojson_log = next(message for message in messages if "stage=geojson_to_linestring " in message)
+    assert "input_coordinates=2" in geojson_log
+    assert "output_geometries=1" in geojson_log
+    overpass_log = next(message for message in messages if "stage=overpass_discovery " in message)
+    assert "discovered_places=1" in overpass_log
+    place_projection_log = next(
+        message for message in messages if "stage=place_projection " in message
+    )
+    assert "input_places=1" in place_projection_log
+    assert "projected_points=1" in place_projection_log
+    filtering_log = next(message for message in messages if "stage=spatial_filtering " in message)
+    assert "input_points=1" in filtering_log
+    assert "retained_places=1" in filtering_log
+    progress_log = next(
+        message for message in messages if "stage=route_progress_calculation " in message
+    )
+    assert "fuel_candidates_processed=1" in progress_log
+    assert "route_progress_values=1" in progress_log
+
+    matrix_request_logs = [
+        message for message in messages if "stage=fuel_station_table_request " in message
+    ]
+    assert len(matrix_request_logs) == 1
+    assert "osrm_requests=1" in matrix_request_logs[0]
+    total_log = next(message for message in messages if "trip_planning total_duration_seconds=" in message)
+    assert "osrm_requests_original_route=1" in total_log
+    assert "osrm_requests_route_table=1" in total_log
+
+
+@pytest.mark.asyncio
+async def test_no_fuel_stations_returns_planner_warning(monkeypatch):
+    await setup_mocks(monkeypatch, [])
+    result = await trip_planning.plan_trip(request())
+    assert result.evaluated_station_ids == ()
+    assert result.fuel_plan.warnings
+    assert "does not establish" in result.fuel_plan.warnings[0]
+
+
+@pytest.mark.asyncio
+async def test_no_stations_inside_corridor_returns_no_candidates(monkeypatch):
+    await setup_mocks(monkeypatch, [station(1, 0.5, offset=1.0)])
+    result = await trip_planning.plan_trip(request())
+    assert result.evaluated_station_ids == ()
+    assert result.fuel_plan.warnings
+
+
+@pytest.mark.asyncio
+async def test_failed_candidate_is_skipped_and_remaining_candidates_reach_planner(monkeypatch):
+    await setup_mocks(monkeypatch, [station(1, 0.2), station(2, 0.5), station(3, 0.8)])
+
+    async def one_null_station(coordinates, sources, destinations):
+        return table_for_request(
+            coordinates, sources, destinations, null_stations=(2,)
+        )
+
+    monkeypatch.setattr(trip_planning, "get_route_table", one_null_station)
+    captured = {}
+
+    def fake_planner(**kwargs):
+        captured.update(kwargs)
+        return SequentialFuelPlan((), ())
+
+    monkeypatch.setattr(trip_planning, "plan_fuel_stops", fake_planner)
+    result = await trip_planning.plan_trip(request())
+
+    assert result.evaluated_station_ids == ("node/1", "node/3")
+    assert tuple(candidate.station.stop_id for candidate in captured["station_candidates"]) == (
+        "node/1", "node/3"
+    )
+    assert len(result.warnings) == 1
+    assert "node/2" in result.warnings[0]
+    assert "null" in result.warnings[0]
+    assert captured["station_to_station_distances_km"] == {
+        ("node/1", "node/3"): 250.0
+    }
+
+
+@pytest.mark.asyncio
+async def test_all_candidate_evaluations_fail_returns_plan_with_warnings(monkeypatch):
+    await setup_mocks(monkeypatch, [station(1, 0.3), station(2, 0.7)])
+
+    async def all_null(coordinates, sources, destinations):
+        return table_for_request(
+            coordinates, sources, destinations, null_stations=(1, 2)
+        )
+
+    monkeypatch.setattr(trip_planning, "get_route_table", all_null)
+    captured = {}
+
+    def fake_planner(**kwargs):
+        captured.update(kwargs)
+        return SequentialFuelPlan((), ("no measured station",))
+
+    monkeypatch.setattr(trip_planning, "plan_fuel_stops", fake_planner)
+    result = await trip_planning.plan_trip(request())
+
+    assert result.evaluated_station_ids == ()
+    assert captured["station_candidates"] == []
+    assert len(result.warnings) == 2
+    assert any("node/1" in warning for warning in result.warnings)
+    assert any("node/2" in warning for warning in result.warnings)
+    assert result.fuel_plan.warnings == ("no measured station",)
+
+
+@pytest.mark.asyncio
+async def test_table_provider_failure_preserves_per_station_warning_behavior(monkeypatch):
+    await setup_mocks(monkeypatch, [station(1, 0.3), station(2, 0.7)])
+
+    async def fail_table(coordinates, sources, destinations):
+        raise RoutingUnavailableError("Table service unavailable")
+
+    monkeypatch.setattr(trip_planning, "get_route_table", fail_table)
+    result = await trip_planning.plan_trip(request())
+
+    assert result.evaluated_station_ids == ()
+    assert len(result.warnings) == 2
+    assert all("Table service unavailable" in warning for warning in result.warnings)
+    assert "node/1" in result.warnings[0]
+    assert "node/2" in result.warnings[1]
+
+
+@pytest.mark.asyncio
+async def test_overpass_failure_propagates(monkeypatch):
+    async def fail(*args):
+        raise OverpassUnavailableError("Overpass down")
+    monkeypatch.setattr(trip_planning, "get_route", lambda *_: _return(ROUTE))
+    monkeypatch.setattr(trip_planning, "discover_places", fail)
+    with pytest.raises(OverpassUnavailableError, match="Overpass down"):
+        await trip_planning.plan_trip(request())
+
+
+@pytest.mark.asyncio
+async def test_candidate_selection_is_capped_at_ten_and_distributed(monkeypatch):
+    places = [station(index + 1, index / 29) for index in range(30)]
+    await setup_mocks(monkeypatch, places)
+    table_calls = []
+
+    async def count_calls(coordinates, sources, destinations):
+        table_calls.append((coordinates, sources, destinations))
+        return table_for_request(coordinates, sources, destinations)
+
+    monkeypatch.setattr(trip_planning, "get_route_table", count_calls)
+    result = await trip_planning.plan_trip(request())
+    assert len(result.evaluated_station_ids) == 10
+    assert result.evaluated_station_ids[0] == "node/1"
+    assert result.evaluated_station_ids[-1] == "node/30"
+    projected_route = trip_planning.project_geometry(
+        trip_planning.geojson_to_linestring(GEOMETRY)
+    )
+    progress_by_id = {
+        f"node/{index + 1}": trip_planning.route_progress_km(
+            projected_route, station(index + 1, index / 29)
+        )
+        for index in range(30)
+    }
+    selected_progress = [progress_by_id[stop_id] for stop_id in result.evaluated_station_ids]
+    assert selected_progress[0] == pytest.approx(min(progress_by_id.values()))
+    assert selected_progress[-1] == pytest.approx(max(progress_by_id.values()))
+    selected_indices = [int(stop_id.split("/")[1]) - 1 for stop_id in result.evaluated_station_ids]
+    index_gaps = [right - left for left, right in zip(selected_indices, selected_indices[1:])]
+    assert max(index_gaps) - min(index_gaps) <= 1
+    assert len(table_calls) == 1
+    coordinates, sources, destinations = table_calls[0]
+    assert len(coordinates) == 12
+    assert sources == list(range(11))
+    assert destinations == list(range(1, 12))
+
+
+@pytest.mark.asyncio
+async def test_failed_pair_measurement_is_omitted_and_reported_without_inventing(monkeypatch):
+    await setup_mocks(monkeypatch, [station(1, 0.2), station(2, 0.5), station(3, 0.8)])
+
+    async def null_first_pair(coordinates, sources, destinations):
+        return table_for_request(
+            coordinates, sources, destinations, null_pairs=((1, 2),)
+        )
+
+    monkeypatch.setattr(trip_planning, "get_route_table", null_first_pair)
+    captured = {}
+
+    def fake_planner(**kwargs):
+        captured.update(kwargs)
+        return SequentialFuelPlan((), ("planner warning",))
+
+    monkeypatch.setattr(trip_planning, "plan_fuel_stops", fake_planner)
+    result = await trip_planning.plan_trip(request())
+    assert captured["station_to_station_distances_km"] == {
+        ("node/1", "node/3"): 250.0,
+        ("node/2", "node/3"): 250.0,
+    }
+    assert len(result.warnings) == 1
+    assert "node/1" in result.warnings[0] and "node/2" in result.warnings[0]
+
+
+@pytest.mark.asyncio
+async def test_table_matrix_uses_correct_one_based_station_indices_and_one_request(monkeypatch):
+    await setup_mocks(monkeypatch, [station(1, 0.2), station(2, 0.5), station(3, 0.8)])
+    calls = []
+
+    async def unique_table(coordinates, sources, destinations):
+        calls.append((coordinates, sources, destinations))
+        distances = (
+            (101, 102, 103, 541),
+            (0, 12, 13, 401),
+            (21, 0, 23, 402),
+            (31, 32, 0, 403),
+        )
+        durations = (
+            (1001, 1002, 1003, 30000),
+            (0, 112, 113, 2001),
+            (121, 0, 123, 2002),
+            (131, 132, 0, 2003),
+        )
+        return RouteTableResult(
+            distances_km=distances,
+            durations_seconds=durations,
+            sources=tuple(RouteTableWaypoint(tuple(coordinates[index]), 0) for index in sources),
+            destinations=tuple(
+                RouteTableWaypoint(tuple(coordinates[index]), 0) for index in destinations
+            ),
+        )
+
+    monkeypatch.setattr(trip_planning, "get_route_table", unique_table)
+    captured = {}
+
+    def fake_planner(**kwargs):
+        captured.update(kwargs)
+        return SequentialFuelPlan((), ())
+
+    monkeypatch.setattr(trip_planning, "plan_fuel_stops", fake_planner)
+    await trip_planning.plan_trip(request())
+
+    assert len(calls) == 1
+    coordinates, sources, destinations = calls[0]
+    assert sources == [0, 1, 2, 3]
+    assert destinations == [1, 2, 3, 4]
+    assert coordinates[0] == tuple(ROUTE["waypoints"][0]["location"])
+    assert coordinates[-1] == tuple(ROUTE["waypoints"][1]["location"])
+    candidates = captured["station_candidates"]
+    assert [candidate.origin_to_station_driving_distance_km for candidate in candidates] == [
+        101, 102, 103
+    ]
+    assert [candidate.station_to_destination_driving_distance_km for candidate in candidates] == [
+        401, 402, 403
+    ]
+    assert [candidate.detour_distance_km for candidate in candidates] == [-39, -37, -35]
+    assert [candidate.detour_duration_seconds for candidate in candidates] == [
+        1001 + 2001 - 30000,
+        1002 + 2002 - 30000,
+        1003 + 2003 - 30000,
+    ]
+    assert captured["station_to_station_distances_km"] == {
+        ("node/1", "node/2"): 12,
+        ("node/1", "node/3"): 13,
+        ("node/2", "node/3"): 23,
+    }
+
+
+@pytest.mark.asyncio
+async def test_missing_original_waypoints_uses_resolved_location_coordinates(monkeypatch):
+    route_without_waypoints = {key: value for key, value in ROUTE.items() if key != "waypoints"}
+    captured = {}
+
+    async def inspect_table(coordinates, sources, destinations):
+        captured.update({"coordinates": coordinates, "sources": sources, "destinations": destinations})
+        return table_for_request(coordinates, sources, destinations)
+
+    await setup_mocks(monkeypatch, [station(1, 0.5)], inspect_table)
+    monkeypatch.setattr(
+        trip_planning, "get_route", lambda *_: _return(route_without_waypoints)
+    )
+    await trip_planning.plan_trip(request())
+    assert captured["coordinates"][0] == (72.8777, 19.076)
+    assert captured["coordinates"][-1] == (73.8278, 15.4909)

@@ -1,0 +1,183 @@
+import pytest
+from pydantic import ValidationError
+
+from app.schemas import (
+    FuelAnalysis,
+    FuelStopResult,
+    PlaceResult,
+    TripPlanRequest,
+    TripPlanResponse,
+    VehicleInput,
+)
+
+
+def valid_place():
+    return {
+        "stop_id": "node/123",
+        "name": "Example Fuel",
+        "category": "fuel",
+        "latitude": 19.1,
+        "longitude": 72.8,
+    }
+
+
+def valid_fuel_stop():
+    return {
+        "station": valid_place(),
+        "stop_kind": "required",
+        "route_progress_km": 120.0,
+        "detour_distance_km": -0.5,
+        "detour_duration_seconds": 90.0,
+        "fuel_on_arrival_l": 8.5,
+        "refill_assumption": "MVP assumption: refill to tank capacity.",
+        "reason": "Reachable while preserving reserve.",
+    }
+
+
+def valid_trip_response():
+    return {
+        "route": {
+            "distance_km": 541,
+            "duration_minutes": 500,
+            "geometry": {"type": "LineString", "coordinates": []},
+        },
+        "fuel_analysis": {
+            "safe_range_km": 100,
+            "estimated_fuel_required_l": 27.05,
+            "additional_fuel_required_l": 19.55,
+            "recommended_stops": [valid_fuel_stop()],
+            "warnings": [],
+        },
+        "places": [valid_place()],
+    }
+
+
+def test_typed_response_models_serialize_nested_place_and_fuel_stop():
+    response = TripPlanResponse.model_validate(valid_trip_response())
+    dumped = response.model_dump()
+
+    assert isinstance(response.places[0], PlaceResult)
+    assert isinstance(response.fuel_analysis, FuelAnalysis)
+    assert isinstance(response.fuel_analysis.recommended_stops[0], FuelStopResult)
+    assert dumped["places"][0]["stop_id"] == "node/123"
+    assert dumped["fuel_analysis"]["recommended_stops"][0]["stop_kind"] == "required"
+    # Signed detour differences are retained as reported by OSRM.
+    assert dumped["fuel_analysis"]["recommended_stops"][0]["detour_distance_km"] == -0.5
+    assert dumped["itinerary"] == {"summary": "", "stops": []}
+
+
+@pytest.mark.parametrize("stop_kind", ["mandatory", "", "REQUIRED", None])
+def test_fuel_stop_rejects_invalid_stop_kind(stop_kind):
+    data = valid_fuel_stop()
+    data["stop_kind"] = stop_kind
+    with pytest.raises(ValidationError):
+        FuelStopResult.model_validate(data)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("latitude", -90.01),
+        ("latitude", 90.01),
+        ("longitude", -180.01),
+        ("longitude", 180.01),
+    ],
+)
+def test_place_rejects_out_of_range_coordinates(field, value):
+    data = valid_place()
+    data[field] = value
+    with pytest.raises(ValidationError):
+        PlaceResult.model_validate(data)
+
+
+@pytest.mark.parametrize("value", [True, False, float("nan"), float("inf"), -float("inf"), "12"])
+@pytest.mark.parametrize("field", ["latitude", "longitude"])
+def test_place_rejects_boolean_non_numeric_and_non_finite_coordinates(field, value):
+    data = valid_place()
+    data[field] = value
+    with pytest.raises(ValidationError):
+        PlaceResult.model_validate(data)
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["route_progress_km", "detour_duration_seconds", "fuel_on_arrival_l"],
+)
+@pytest.mark.parametrize("value", [True, float("nan"), float("inf"), -1])
+def test_fuel_stop_rejects_invalid_non_negative_numeric_fields(field, value):
+    data = valid_fuel_stop()
+    data[field] = value
+    with pytest.raises(ValidationError):
+        FuelStopResult.model_validate(data)
+
+
+@pytest.mark.parametrize("value", [True, float("nan"), float("inf"), "-2"])
+def test_detour_distance_rejects_boolean_non_numeric_and_non_finite_values(value):
+    data = valid_fuel_stop()
+    data["detour_distance_km"] = value
+    with pytest.raises(ValidationError):
+        FuelStopResult.model_validate(data)
+
+
+def test_existing_request_models_and_defaults_remain_compatible():
+    request = TripPlanRequest(
+        origin=" Mumbai ",
+        destination="Panaji",
+        vehicle={
+            "mileage_kmpl": 18,
+            "tank_capacity_l": 45,
+            "current_fuel_l": 20,
+        },
+    )
+    assert request.origin == "Mumbai"
+    assert request.preferences.reserve_fraction == 0.15
+    assert request.preferences.max_detour_minutes == 15
+    assert request.preferences.interests == []
+    assert request.departure_time is None
+    assert VehicleInput.model_validate(request.vehicle.model_dump()) == request.vehicle
+
+
+def test_existing_response_defaults_remain_compatible():
+    response_data = valid_trip_response()
+    del response_data["places"]
+    del response_data["fuel_analysis"]["recommended_stops"]
+    response = TripPlanResponse.model_validate(response_data)
+    assert response.places == []
+    assert response.fuel_analysis.recommended_stops == []
+    assert response.warnings == []
+
+
+@pytest.mark.parametrize("value", [True, float("nan"), float("inf"), -1])
+@pytest.mark.parametrize("field", ["distance_km", "duration_minutes"])
+def test_route_metrics_reject_invalid_non_negative_numbers(field, value):
+    route = {
+        "distance_km": 100.0,
+        "duration_minutes": 90.0,
+        "geometry": {"type": "LineString", "coordinates": []},
+    }
+    route[field] = value
+    with pytest.raises(ValidationError):
+        TripPlanResponse.model_validate({
+            "route": route,
+            "fuel_analysis": {
+                "safe_range_km": 100,
+                "estimated_fuel_required_l": 5,
+                "additional_fuel_required_l": 0,
+            },
+        })
+
+
+@pytest.mark.parametrize("value", [True, float("nan"), float("inf"), -1])
+@pytest.mark.parametrize(
+    "field",
+    ["safe_range_km", "estimated_fuel_required_l", "additional_fuel_required_l"],
+)
+def test_fuel_analysis_metrics_reject_invalid_non_negative_numbers(field, value):
+    data = {
+        "safe_range_km": 100.0,
+        "estimated_fuel_required_l": 5.0,
+        "additional_fuel_required_l": 0.0,
+    }
+    data[field] = value
+    with pytest.raises(ValidationError):
+        FuelAnalysis.model_validate(data)

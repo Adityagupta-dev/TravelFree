@@ -1,0 +1,9 @@
+fastapi
+uvicorn[standard]
+httpx
+shapely
+pydantic
+pytest
+pytest-asyncio
+shapely==2.2.0
+pyproj==3.8.0

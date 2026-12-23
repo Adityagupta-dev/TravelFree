@@ -1,0 +1,482 @@
+"""Deterministic fuel calculations, independent of providers and web APIs."""
+
+from dataclasses import dataclass
+import math
+
+from app.places import OSMPlace
+
+
+@dataclass(frozen=True)
+class FuelResult:
+    safe_range_km: float
+    estimated_fuel_required_l: float
+    additional_fuel_required_l: float
+
+
+@dataclass(frozen=True)
+class FuelStationEvaluation:
+    reserve_fuel_l: float
+    fuel_used_l: float
+    fuel_on_arrival_l: float
+    reachable: bool
+    reason: str
+
+
+@dataclass(frozen=True)
+class RefillSimulationResult:
+    starting_fuel_l: float
+    reserve_fuel_l: float
+    fuel_used_l: float
+    fuel_on_arrival_l: float
+    reachable: bool
+    reason: str
+
+
+@dataclass(frozen=True)
+class FuelStationCandidate:
+    station: OSMPlace
+    route_progress_km: float
+    origin_to_station_driving_distance_km: float
+    station_to_destination_driving_distance_km: float
+    detour_distance_km: float
+    detour_duration_seconds: float
+    corridor_eligible: bool
+
+
+@dataclass(frozen=True)
+class FuelStopRecommendation:
+    station: OSMPlace
+    stop_kind: str
+    route_progress_km: float
+    detour_distance_km: float
+    detour_duration_seconds: float
+    fuel_on_arrival_l: float
+    refill_assumption: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class SequentialFuelPlan:
+    recommendations: tuple[FuelStopRecommendation, ...]
+    warnings: tuple[str, ...]
+
+
+def _finite_number(name: str, value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be numeric")
+    try:
+        number = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError(f"{name} must be finite") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be finite")
+    return number
+
+
+def _validated_station_inputs(
+    *, tank_capacity_l: float, mileage_kmpl: float, reserve_fraction: float
+) -> tuple[float, float, float]:
+    tank_capacity = _finite_number("tank_capacity_l", tank_capacity_l)
+    mileage = _finite_number("mileage_kmpl", mileage_kmpl)
+    reserve = _finite_number("reserve_fraction", reserve_fraction)
+    if tank_capacity <= 0:
+        raise ValueError("tank_capacity_l must be positive")
+    if mileage <= 0:
+        raise ValueError("mileage_kmpl must be positive")
+    if not 0 <= reserve < 1:
+        raise ValueError("reserve_fraction must be in [0, 1)")
+    return tank_capacity, mileage, reserve
+
+
+def evaluate_fuel_station(
+    *,
+    current_fuel_l: float,
+    tank_capacity_l: float,
+    mileage_kmpl: float,
+    reserve_fraction: float,
+    distance_to_station_km: float,
+) -> FuelStationEvaluation:
+    """Evaluate whether a station can be reached while retaining reserve."""
+    current_fuel = _finite_number("current_fuel_l", current_fuel_l)
+    tank_capacity, mileage, reserve_fraction = _validated_station_inputs(
+        tank_capacity_l=tank_capacity_l,
+        mileage_kmpl=mileage_kmpl,
+        reserve_fraction=reserve_fraction,
+    )
+    distance = _finite_number("distance_to_station_km", distance_to_station_km)
+    if current_fuel < 0:
+        raise ValueError("current_fuel_l must be non-negative")
+    if current_fuel > tank_capacity:
+        raise ValueError("current_fuel_l cannot exceed tank_capacity_l")
+    if distance < 0:
+        raise ValueError("distance_to_station_km must be non-negative")
+
+    reserve_fuel_l = tank_capacity * reserve_fraction
+    fuel_used_l = distance / mileage
+    fuel_on_arrival_l = current_fuel - fuel_used_l
+    reachable = fuel_on_arrival_l >= reserve_fuel_l
+    reason = (
+        "Reachable while preserving the configured reserve."
+        if reachable
+        else "Not reachable while preserving the configured reserve."
+    )
+    return FuelStationEvaluation(
+        reserve_fuel_l=reserve_fuel_l,
+        fuel_used_l=fuel_used_l,
+        fuel_on_arrival_l=fuel_on_arrival_l,
+        reachable=reachable,
+        reason=reason,
+    )
+
+
+def simulate_full_refill(
+    *,
+    tank_capacity_l: float,
+    mileage_kmpl: float,
+    reserve_fraction: float,
+    next_leg_distance_km: float,
+) -> RefillSimulationResult:
+    """Simulate the next leg assuming a refill to full tank capacity."""
+    tank_capacity, mileage, reserve_fraction = _validated_station_inputs(
+        tank_capacity_l=tank_capacity_l,
+        mileage_kmpl=mileage_kmpl,
+        reserve_fraction=reserve_fraction,
+    )
+    distance = _finite_number("next_leg_distance_km", next_leg_distance_km)
+    if distance < 0:
+        raise ValueError("next_leg_distance_km must be non-negative")
+
+    fuel_used_l = distance / mileage
+    reserve_fuel_l = tank_capacity * reserve_fraction
+    fuel_on_arrival_l = tank_capacity - fuel_used_l
+    reachable = fuel_on_arrival_l >= reserve_fuel_l
+    reason = (
+        "Assuming a refill to tank capacity, the next leg is reachable while preserving reserve."
+        if reachable
+        else "Assuming a refill to tank capacity, the next leg is not reachable while preserving reserve."
+    )
+    return RefillSimulationResult(
+        starting_fuel_l=tank_capacity,
+        reserve_fuel_l=reserve_fuel_l,
+        fuel_used_l=fuel_used_l,
+        fuel_on_arrival_l=fuel_on_arrival_l,
+        reachable=reachable,
+        reason=reason,
+    )
+
+
+def plan_fuel_stops(
+    *,
+    current_fuel_l: float,
+    tank_capacity_l: float,
+    mileage_kmpl: float,
+    reserve_fraction: float,
+    station_candidates: list[FuelStationCandidate],
+    destination_route_distance_km: float,
+    optional_refill_margin_km: float = 50,
+    max_optional_detour_km: float = 10,
+    station_to_station_distances_km: dict[tuple[str, str], float] | None = None,
+) -> SequentialFuelPlan:
+    """Plan deterministic required stops and at most one optional early refill.
+
+    Pairwise station distances must be measured OSRM driving distances keyed by
+    (from_stop_id, to_stop_id). They are required to evaluate legs after a
+    previous station; origin-to-station distances are never reused for that.
+    """
+    current_fuel = _finite_number("current_fuel_l", current_fuel_l)
+    tank_capacity, mileage, reserve_fraction = _validated_station_inputs(
+        tank_capacity_l=tank_capacity_l,
+        mileage_kmpl=mileage_kmpl,
+        reserve_fraction=reserve_fraction,
+    )
+    destination_distance = _finite_number(
+        "destination_route_distance_km", destination_route_distance_km
+    )
+    margin = _finite_number("optional_refill_margin_km", optional_refill_margin_km)
+    max_optional_detour = _finite_number(
+        "max_optional_detour_km", max_optional_detour_km
+    )
+    if current_fuel < 0:
+        raise ValueError("current_fuel_l must be non-negative")
+    if current_fuel > tank_capacity:
+        raise ValueError("current_fuel_l cannot exceed tank_capacity_l")
+    if destination_distance < 0:
+        raise ValueError("destination_route_distance_km must be non-negative")
+    if margin < 25:
+        raise ValueError("optional_refill_margin_km must be at least 25 km")
+    if max_optional_detour < 0:
+        raise ValueError("max_optional_detour_km must be non-negative")
+    if not isinstance(station_candidates, list):
+        raise ValueError("station_candidates must be a list")
+
+    pairwise_distances = (
+        {} if station_to_station_distances_km is None else station_to_station_distances_km
+    )
+    if not isinstance(pairwise_distances, dict):
+        raise ValueError("station_to_station_distances_km must be a dictionary")
+    for pair, distance in pairwise_distances.items():
+        if (
+            not isinstance(pair, tuple)
+            or len(pair) != 2
+            or any(not isinstance(stop_id, str) for stop_id in pair)
+        ):
+            raise ValueError("station-to-station distance keys must be stop_id pairs")
+        validated_distance = _finite_number("station-to-station distance", distance)
+        if validated_distance < 0:
+            raise ValueError("station-to-station distances must be non-negative")
+
+    unique_candidates = {}
+    for candidate in station_candidates:
+        if not isinstance(candidate, FuelStationCandidate):
+            raise ValueError("each candidate must be a FuelStationCandidate")
+        if not isinstance(candidate.station, OSMPlace):
+            raise ValueError("candidate station must be an OSMPlace")
+        if candidate.station.category != "fuel":
+            raise ValueError("candidate OSMPlace must have category 'fuel'")
+        if not isinstance(candidate.corridor_eligible, bool):
+            raise ValueError("candidate corridor_eligible must be a boolean")
+
+        route_progress = _finite_number("route_progress_km", candidate.route_progress_km)
+        origin_distance = _finite_number(
+            "origin_to_station_driving_distance_km",
+            candidate.origin_to_station_driving_distance_km,
+        )
+        station_destination_distance = _finite_number(
+            "station_to_destination_driving_distance_km",
+            candidate.station_to_destination_driving_distance_km,
+        )
+        detour_distance = _finite_number("detour_distance_km", candidate.detour_distance_km)
+        detour_duration = _finite_number(
+            "detour_duration_seconds", candidate.detour_duration_seconds
+        )
+        if route_progress < 0 or origin_distance < 0 or station_destination_distance < 0:
+            raise ValueError("route progress and driving distances must be non-negative")
+        # Detour metrics are preserved as supplied, including negative differences.
+        normalized_candidate = FuelStationCandidate(
+            station=candidate.station,
+            route_progress_km=route_progress,
+            origin_to_station_driving_distance_km=origin_distance,
+            station_to_destination_driving_distance_km=station_destination_distance,
+            detour_distance_km=detour_distance,
+            detour_duration_seconds=detour_duration,
+            corridor_eligible=candidate.corridor_eligible,
+        )
+        unique_candidates.setdefault(candidate.station.stop_id, normalized_candidate)
+
+    ordered = sorted(
+        (candidate for candidate in unique_candidates.values() if candidate.corridor_eligible),
+        key=lambda candidate: (candidate.route_progress_km, candidate.station.stop_id),
+    )
+    destination_evaluation = evaluate_fuel_station(
+        current_fuel_l=current_fuel,
+        tank_capacity_l=tank_capacity,
+        mileage_kmpl=mileage,
+        reserve_fraction=reserve_fraction,
+        distance_to_station_km=destination_distance,
+    )
+    refill_assumption = "MVP assumption: refill to tank capacity."
+
+    if destination_evaluation.reachable:
+        safe_range_km = max(
+            0.0,
+            current_fuel - tank_capacity * reserve_fraction,
+        ) * mileage
+        trigger_station = next(
+            (
+                candidate
+                for candidate in ordered
+                if evaluate_fuel_station(
+                    current_fuel_l=current_fuel,
+                    tank_capacity_l=tank_capacity,
+                    mileage_kmpl=mileage,
+                    reserve_fraction=reserve_fraction,
+                    distance_to_station_km=(
+                        candidate.origin_to_station_driving_distance_km
+                    ),
+                ).reachable
+                and safe_range_km - candidate.origin_to_station_driving_distance_km < margin
+            ),
+            None,
+        )
+        if trigger_station is not None:
+            earlier_candidates = [
+                candidate
+                for candidate in ordered
+                if candidate.route_progress_km < trigger_station.route_progress_km
+                and candidate.detour_distance_km <= max_optional_detour
+                and evaluate_fuel_station(
+                    current_fuel_l=current_fuel,
+                    tank_capacity_l=tank_capacity,
+                    mileage_kmpl=mileage,
+                    reserve_fraction=reserve_fraction,
+                    distance_to_station_km=(
+                        candidate.origin_to_station_driving_distance_km
+                    ),
+                ).reachable
+            ]
+            if earlier_candidates:
+                early_station = min(
+                    earlier_candidates,
+                    key=lambda candidate: (
+                        candidate.detour_duration_seconds,
+                        candidate.detour_distance_km,
+                        candidate.route_progress_km,
+                        candidate.station.stop_id,
+                    ),
+                )
+                arrival = evaluate_fuel_station(
+                    current_fuel_l=current_fuel,
+                    tank_capacity_l=tank_capacity,
+                    mileage_kmpl=mileage,
+                    reserve_fraction=reserve_fraction,
+                    distance_to_station_km=early_station.origin_to_station_driving_distance_km,
+                )
+                return SequentialFuelPlan(
+                    recommendations=(FuelStopRecommendation(
+                        station=early_station.station,
+                        stop_kind="optional",
+                        route_progress_km=early_station.route_progress_km,
+                        detour_distance_km=early_station.detour_distance_km,
+                        detour_duration_seconds=early_station.detour_duration_seconds,
+                        fuel_on_arrival_l=arrival.fuel_on_arrival_l,
+                        refill_assumption=refill_assumption,
+                        reason=(
+                            "Optional early refill: later mapped station "
+                            f"{trigger_station.station.stop_id} would leave "
+                            f"{safe_range_km - trigger_station.origin_to_station_driving_distance_km:.1f} km "
+                            f"of safe-range headroom, below the configured {margin:g} km margin. "
+                            f"Earlier station {early_station.station.stop_id} is reachable while "
+                            "preserving reserve and its reported detour difference of "
+                            f"{early_station.detour_distance_km:.2f} km is within the "
+                            f"{max_optional_detour:g} km optional detour limit."
+                        ),
+                    ),),
+                    warnings=(),
+                )
+        return SequentialFuelPlan(recommendations=(), warnings=())
+
+    recommendations = []
+    warnings = []
+    previous_station = None
+    fuel_at_current_position = current_fuel
+    distance_from_current_to_destination = destination_distance
+
+    for candidate in ordered:
+        if previous_station is None:
+            distance_to_candidate = candidate.origin_to_station_driving_distance_km
+        else:
+            pair = (previous_station.station.stop_id, candidate.station.stop_id)
+            if pair not in pairwise_distances:
+                warnings.append(
+                    "Cannot evaluate the next station leg because measured OSRM "
+                    f"distance {pair[0]} -> {pair[1]} is missing; no origin-based "
+                    "distance was reused."
+                )
+                continue
+            distance_to_candidate = _finite_number(
+                "station-to-station distance", pairwise_distances[pair]
+            )
+
+        arrival = evaluate_fuel_station(
+            current_fuel_l=fuel_at_current_position,
+            tank_capacity_l=tank_capacity,
+            mileage_kmpl=mileage,
+            reserve_fraction=reserve_fraction,
+            distance_to_station_km=distance_to_candidate,
+        )
+        if not arrival.reachable:
+            continue
+
+        current_destination_check = evaluate_fuel_station(
+            current_fuel_l=fuel_at_current_position,
+            tank_capacity_l=tank_capacity,
+            mileage_kmpl=mileage,
+            reserve_fraction=reserve_fraction,
+            distance_to_station_km=distance_from_current_to_destination,
+        )
+        if current_destination_check.reachable:
+            break
+
+        post_refill = simulate_full_refill(
+            tank_capacity_l=tank_capacity,
+            mileage_kmpl=mileage,
+            reserve_fraction=reserve_fraction,
+            next_leg_distance_km=candidate.station_to_destination_driving_distance_km,
+        )
+        if post_refill.reachable:
+            reason = (
+                "Required refuel: the destination is beyond current safe range; "
+                "this station is reachable while preserving reserve, and a full "
+                "refill makes the destination leg reachable."
+            )
+        else:
+            reason = (
+                "Required first refuel: the destination remains beyond safe range "
+                "after a full refill; another measured station-to-station leg is needed."
+            )
+        recommendations.append(FuelStopRecommendation(
+            station=candidate.station,
+            stop_kind="required",
+            route_progress_km=candidate.route_progress_km,
+            detour_distance_km=candidate.detour_distance_km,
+            detour_duration_seconds=candidate.detour_duration_seconds,
+            fuel_on_arrival_l=arrival.fuel_on_arrival_l,
+            refill_assumption=refill_assumption,
+            reason=reason,
+        ))
+
+        if post_refill.reachable:
+            return SequentialFuelPlan(tuple(recommendations), tuple(warnings))
+        previous_station = candidate
+        fuel_at_current_position = tank_capacity
+        distance_from_current_to_destination = candidate.station_to_destination_driving_distance_km
+
+    if not ordered:
+        warnings.append(
+            "No corridor-eligible mapped fuel station candidate was supplied; "
+            "this does not establish that no real station exists."
+        )
+    elif not recommendations:
+        warnings.append(
+            "No supplied corridor-eligible mapped station could be confirmed "
+            "reachable while preserving reserve; this does not establish that "
+            "no real station exists."
+        )
+    else:
+        warnings.append(
+            "The available station data does not establish a complete safe route "
+            "to the destination; verify additional mapped stations and measured legs."
+        )
+    return SequentialFuelPlan(tuple(recommendations), tuple(warnings))
+
+
+def calculate_fuel(
+    *,
+    distance_km: float,
+    mileage_kmpl: float,
+    tank_capacity_l: float,
+    current_fuel_l: float,
+    reserve_fraction: float = 0.15,
+) -> FuelResult:
+    """Return safe range, journey consumption, and fuel gap separately.
+
+    Additional fuel is the amount needed to cover journey consumption while
+    retaining the configured reserve at the destination.
+    """
+    if distance_km < 0:
+        raise ValueError("distance_km must be non-negative")
+    if mileage_kmpl <= 0:
+        raise ValueError("mileage_kmpl must be positive")
+    if tank_capacity_l <= 0:
+        raise ValueError("tank_capacity_l must be positive")
+    if not 0 <= current_fuel_l <= tank_capacity_l:
+        raise ValueError("current_fuel_l must be between zero and tank capacity")
+    if not 0 <= reserve_fraction < 1:
+        raise ValueError("reserve_fraction must be in [0, 1)")
+
+    reserve_l = tank_capacity_l * reserve_fraction
+    usable_fuel_l = max(0.0, current_fuel_l - reserve_l)
+    safe_range_km = usable_fuel_l * mileage_kmpl
+    journey_fuel_l = distance_km / mileage_kmpl
+    additional_fuel_l = max(0.0, journey_fuel_l + reserve_l - current_fuel_l)
+    return FuelResult(safe_range_km, journey_fuel_l, additional_fuel_l)

@@ -1,0 +1,100 @@
+from datetime import datetime
+import math
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, BeforeValidator, Field, field_validator, model_validator
+
+
+def _finite_numeric(value):
+    """Reject booleans and non-finite/non-numeric values before Pydantic coercion."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("value must be a finite number")
+    try:
+        number = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError("value must be a finite number") from exc
+    if not math.isfinite(number):
+        raise ValueError("value must be a finite number")
+    return number
+
+
+FiniteNumber = Annotated[float, BeforeValidator(_finite_numeric)]
+NonNegativeNumber = Annotated[FiniteNumber, Field(ge=0)]
+
+
+class VehicleInput(BaseModel):
+    type: str = "car"
+    fuel_type: str = "petrol"
+    mileage_kmpl: float = Field(gt=0)
+    tank_capacity_l: float = Field(gt=0)
+    current_fuel_l: float = Field(ge=0)
+
+    @model_validator(mode="after")
+    def current_fuel_within_tank(self):
+        if self.current_fuel_l > self.tank_capacity_l:
+            raise ValueError("current_fuel_l cannot exceed tank_capacity_l")
+        return self
+
+
+class PreferencesInput(BaseModel):
+    reserve_fraction: float = Field(default=0.15, ge=0, lt=1)
+    max_detour_minutes: float = Field(default=15, gt=0)
+    interests: list[str] = Field(default_factory=list)
+
+
+class TripPlanRequest(BaseModel):
+    origin: str
+    destination: str
+    departure_time: datetime | None = None
+    vehicle: VehicleInput
+    preferences: PreferencesInput = Field(default_factory=PreferencesInput)
+
+    @field_validator("origin", "destination")
+    @classmethod
+    def location_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("location cannot be blank")
+        return value.strip()
+
+
+class RouteResult(BaseModel):
+    distance_km: NonNegativeNumber
+    duration_minutes: NonNegativeNumber
+    geometry: dict
+
+
+class PlaceResult(BaseModel):
+    stop_id: str
+    name: str | None = None
+    category: str
+    latitude: Annotated[FiniteNumber, Field(ge=-90, le=90)]
+    longitude: Annotated[FiniteNumber, Field(ge=-180, le=180)]
+
+
+class FuelStopResult(BaseModel):
+    station: PlaceResult
+    stop_kind: Literal["required", "optional"]
+    route_progress_km: NonNegativeNumber
+    # Detour is a signed difference between two route measurements, so it can
+    # legitimately be negative when OSRM snaps endpoints differently.
+    detour_distance_km: FiniteNumber
+    detour_duration_seconds: NonNegativeNumber
+    fuel_on_arrival_l: NonNegativeNumber
+    refill_assumption: str
+    reason: str
+
+
+class FuelAnalysis(BaseModel):
+    safe_range_km: NonNegativeNumber
+    estimated_fuel_required_l: NonNegativeNumber
+    additional_fuel_required_l: NonNegativeNumber
+    recommended_stops: list[FuelStopResult] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class TripPlanResponse(BaseModel):
+    route: RouteResult
+    fuel_analysis: FuelAnalysis
+    places: list[PlaceResult] = Field(default_factory=list)
+    itinerary: dict = Field(default_factory=lambda: {"summary": "", "stops": []})
+    warnings: list[str] = Field(default_factory=list)
