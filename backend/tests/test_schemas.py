@@ -36,6 +36,7 @@ def valid_fuel_stop():
 
 def valid_trip_response():
     return {
+        "places_discovery_status": "available",
         "route": {
             "distance_km": 541,
             "duration_minutes": 500,
@@ -147,6 +148,13 @@ def test_existing_response_defaults_remain_compatible():
     assert response.warnings == []
 
 
+def test_discovery_status_rejects_unknown_values():
+    data = valid_trip_response()
+    data["places_discovery_status"] = "complete"
+    with pytest.raises(ValidationError):
+        TripPlanResponse.model_validate(data)
+
+
 @pytest.mark.parametrize("value", [True, float("nan"), float("inf"), -1])
 @pytest.mark.parametrize("field", ["distance_km", "duration_minutes"])
 def test_route_metrics_reject_invalid_non_negative_numbers(field, value):
@@ -158,6 +166,7 @@ def test_route_metrics_reject_invalid_non_negative_numbers(field, value):
     route[field] = value
     with pytest.raises(ValidationError):
         TripPlanResponse.model_validate({
+            "places_discovery_status": "available",
             "route": route,
             "fuel_analysis": {
                 "safe_range_km": 100,

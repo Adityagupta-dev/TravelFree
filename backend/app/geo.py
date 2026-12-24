@@ -5,10 +5,12 @@ import math
 from time import perf_counter
 
 from pyproj import Transformer
-from shapely import intersects, points, transform
+from shapely import intersects, line_locate_point, points, segmentize, transform
 from shapely.geometry import LineString, Point, Polygon
+from shapely.ops import substring
 
-from app.places import OSMPlace
+from app.places import OSMPlace, route_bbox
+from app.performance import measure_stage
 
 
 logger = logging.getLogger(__name__)
@@ -59,6 +61,57 @@ def create_route_corridor(projected_route, buffer_distance_m=5000) -> Polygon:
     return projected_route.buffer(buffer_distance_m)
 
 
+def route_segment_bboxes(
+    geometry: dict, segment_length_m: float = 60_000, buffer_distance_m: float = 5_000
+) -> list[tuple[float, float, float, float]]:
+    """Return Overpass boxes for distance-based segments of the route.
+
+    Boxes conservatively enclose the metric buffers. The small geographic
+    margin accounts for rounding and inverse-projection edge curvature.
+    """
+    for value, label in ((segment_length_m, "segment_length_m"),
+                         (buffer_distance_m, "buffer_distance_m")):
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or (isinstance(value, float) and not math.isfinite(value))):
+            raise ValueError(f"{label} must be a finite number")
+    if segment_length_m <= 0 or buffer_distance_m <= 0:
+        raise ValueError("segment length and buffer distance must be positive")
+
+    try:
+        _, west, _, east = route_bbox(geometry, padding_degrees=0)
+    except OverflowError as exc:
+        raise ValueError("route coordinates must be finite numbers") from exc
+    if east - west > 180:
+        raise ValueError("routes crossing the antimeridian are not supported")
+
+    projected = project_geometry(geojson_to_linestring(geometry))
+    length = projected.length
+    if projected.is_empty or not projected.is_valid or not math.isfinite(length) or length <= 0:
+        raise ValueError("route must have a positive, finite projected length")
+    if length / segment_length_m > 1000:
+        raise ValueError("route requires too many segments")
+    count = math.ceil(length / segment_length_m)
+
+    inverse = Transformer.from_crs("EPSG:32643", "EPSG:4326", always_xy=True)
+    boxes = []
+    for index in range(count):
+        start = length * index / count
+        end = length * (index + 1) / count
+        segment = substring(projected, start, end)
+        buffered = create_route_corridor(segment, buffer_distance_m)
+        # Densify straight metric edges before inverse projection.
+        geographic = transform(segmentize(buffered, 1000), inverse.transform, interleaved=False)
+        west, south, east, north = geographic.bounds
+        if not all(math.isfinite(value) for value in (west, south, east, north)):
+            raise ValueError("route buffer cannot be transformed to geographic coordinates")
+        margin = 0.0001
+        bbox = (south - margin, west - margin, north + margin, east + margin)
+        if not (-90 <= bbox[0] <= bbox[2] <= 90 and -180 <= bbox[1] <= bbox[3] <= 180):
+            raise ValueError("route buffer is outside supported geographic bounds")
+        boxes.append(bbox)
+    return boxes
+
+
 def _project_place_points(places: list[OSMPlace]):
     """Project all place coordinates with one transformer and one Shapely batch."""
     if not places:
@@ -79,6 +132,7 @@ def _project_place_points(places: list[OSMPlace]):
     )
 
 
+@measure_stage("corridor_filtering")
 def filter_places_near_route(places: list[OSMPlace], corridor: Polygon) -> list[OSMPlace]:
     """Batch-project place points and keep originals intersecting the corridor."""
     input_count = len(places)
@@ -144,3 +198,42 @@ def route_progress_km(projected_route: LineString, station: OSMPlace) -> float:
     geographic_point = Point(longitude, latitude)
     projected_point = project_geometry(geographic_point)
     return projected_route.project(projected_point) / 1000
+
+
+def batch_route_progress_km(geometry: dict, places: list[OSMPlace]) -> list[float]:
+    """Locate places along a GeoJSON route, returning kilometres in input order."""
+    if not places:
+        return []
+
+    longitudes = []
+    latitudes = []
+    for place in places:
+        if not isinstance(place, OSMPlace):
+            raise ValueError("station must be an OSMPlace")
+        for value, label, limit in (
+            (place.longitude, "longitude", 180),
+            (place.latitude, "latitude", 90),
+        ):
+            if (isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not -limit <= value <= limit):
+                raise ValueError(f"station {label} must be a finite number in range")
+        longitudes.append(place.longitude)
+        latitudes.append(place.latitude)
+
+    route = geojson_to_linestring(geometry)
+    transformer = Transformer.from_crs("EPSG:4326", "EPSG:32643", always_xy=True)
+    with measure_stage("response_selection_route_projection"):
+        projected_route = transform(route, transformer.transform, interleaved=False)
+    if (projected_route.is_empty or not math.isfinite(projected_route.length)
+            or projected_route.length <= 0):
+        raise ValueError("route must have a positive finite projected length")
+
+    with measure_stage("response_selection_point_projection"):
+        projected_points = transform(
+            points(longitudes, latitudes), transformer.transform, interleaved=False,
+        )
+    with measure_stage("response_selection_progress"):
+        distances_m = line_locate_point(projected_route, projected_points)
+        if not all(math.isfinite(distance) for distance in distances_m):
+            raise ValueError("station cannot be projected onto the route")
+        return [float(distance) / 1000 for distance in distances_m]

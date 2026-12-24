@@ -14,13 +14,16 @@ from app.fuel import (
     plan_fuel_stops,
 )
 from app.geo import (
+    batch_route_progress_km,
     create_route_corridor,
     filter_places_near_route,
     geojson_to_linestring,
     project_geometry,
     route_progress_km,
 )
-from app.places import OSMPlace, discover_places
+from app.place_discovery import LocalPlacesCoverageError, LocalPlacesUnavailableError, discover_places
+from app.performance import measure_stage
+from app.places import OSMPlace, OverpassUnavailableError
 from app.routing import (
     RoutingMalformedResponseError,
     RoutingError,
@@ -30,7 +33,7 @@ from app.routing import (
     get_route_table,
     resolve_location,
 )
-from app.schemas import TripPlanRequest
+from app.schemas import PlacesDiscoveryStatus, TripPlanRequest
 
 
 MAX_FUEL_STATION_CANDIDATES = 10
@@ -64,6 +67,7 @@ class TripPlanningResult:
     fuel_plan: SequentialFuelPlan
     warnings: tuple[str, ...]
     evaluated_station_ids: tuple[str, ...]
+    places_discovery_status: PlacesDiscoveryStatus = "available"
 
 
 def _coordinate_from_waypoint(route: dict, index: int) -> tuple[float, float] | None:
@@ -151,11 +155,10 @@ def select_places_for_response(
     if len(distinct) <= limit:
         return distinct
 
-    projected_route = project_geometry(geojson_to_linestring(geometry))
-    ordered = sorted(
-        ((route_progress_km(projected_route, place), place.stop_id, place) for place in distinct),
-        key=lambda item: (item[0], item[1]),
-    )
+    progress = batch_route_progress_km(geometry, distinct)
+    positions = [(distance, place.stop_id, place) for distance, place in zip(progress, distinct)]
+    with measure_stage("response_selection_sort"):
+        ordered = sorted(positions, key=lambda item: (item[0], item[1]))
     if limit == 1:
         return [ordered[0][2]]
     indices = [round(index * (len(ordered) - 1) / (limit - 1)) for index in range(limit)]
@@ -192,7 +195,7 @@ async def _run_trip_planning(
     are limited to adjacent selected stations (at most nine); if planning needs
     a non-adjacent pair, the pure planner reports that missing measurement.
     """
-    with _timed_stage("original_route_retrieval", osrm_requests=1):
+    with _timed_stage("original_route_retrieval", osrm_requests=1), measure_stage("original_route_retrieval"):
         request_counts["original_route"] += 1
         route = await get_route(request.origin, request.destination)
     geometry = route["geometry"]
@@ -203,12 +206,25 @@ async def _run_trip_planning(
     if destination is None:
         destination = resolve_location(request.destination)
 
+    discovery_status: PlacesDiscoveryStatus = "available"
+    discovery_warnings: list[str] = []
     with _timed_stage(
-        "overpass_discovery",
+        "places_discovery",
         osrm_requests=0,
         input_route_coordinates=len(geometry["coordinates"]),
     ) as stage_counts:
-        places = await discover_places(geometry)
+        try:
+            places = await discover_places(geometry)
+        except (LocalPlacesUnavailableError, OverpassUnavailableError) as exc:
+            logger.warning("Place discovery unavailable: %s", exc)
+            places = []
+            discovery_status = "unavailable"
+            discovery_warnings.append(
+                "Place discovery is unavailable. Fuel-stop recommendations cannot be "
+                "established from mapped stations. Verify fuel availability before travelling."
+            )
+            if isinstance(exc, LocalPlacesCoverageError):
+                discovery_warnings.append(str(exc))
         stage_counts["discovered_places"] = len(places)
     coordinates = geometry["coordinates"]
     with _timed_stage(
@@ -230,7 +246,8 @@ async def _run_trip_planning(
     ):
         corridor = create_route_corridor(projected_route)
     corridor_places = filter_places_near_route(places, corridor)
-    selected = _select_distributed_stations(corridor_places, projected_route)
+    with measure_stage("fuel_candidate_preparation"):
+        selected = _select_distributed_stations(corridor_places, projected_route)
 
     measured: list[tuple[OSMPlace, float, int, float, float, float, float]] = []
     candidate_warnings: list[str] = []
@@ -245,7 +262,7 @@ async def _run_trip_planning(
         destination_indices = list(range(1, len(selected) + 2))
         try:
             request_counts["route_table"] += 1
-            with _timed_stage(
+            with measure_stage("osrm_table_request"), _timed_stage(
                 "fuel_station_table_request",
                 selected_candidates=len(selected),
                 osrm_requests=1,
@@ -261,7 +278,7 @@ async def _run_trip_planning(
                 for station, _ in selected
             )
 
-    with _timed_stage(
+    with measure_stage("fuel_candidate_preparation"), _timed_stage(
         "fuel_station_matrix_evaluations",
         selected_candidates=len(selected),
         osrm_requests=0,
@@ -297,7 +314,7 @@ async def _run_trip_planning(
                 ))
 
     candidates = []
-    with _timed_stage("fuel_candidate_construction", osrm_requests=0):
+    with measure_stage("fuel_candidate_preparation"), _timed_stage("fuel_candidate_construction", osrm_requests=0):
         for (
             station,
             progress_km,
@@ -325,7 +342,7 @@ async def _run_trip_planning(
 
     pairwise: dict[tuple[str, str], float] = {}
     pair_warnings: list[str] = []
-    with _timed_stage("station_to_station_matrix_mapping", osrm_requests=0):
+    with measure_stage("fuel_candidate_preparation"), _timed_stage("station_to_station_matrix_mapping", osrm_requests=0):
         if table is not None:
             for earlier, later in zip(measured, measured[1:]):
                 earlier_station, _, earlier_index, *_ = earlier
@@ -352,7 +369,7 @@ async def _run_trip_planning(
                     pairwise[(earlier_station.stop_id, later_station.stop_id)] = distance
 
     vehicle = request.vehicle
-    with _timed_stage("fuel_planner_execution", osrm_requests=0):
+    with measure_stage("fuel_planner_execution"), _timed_stage("fuel_planner_execution", osrm_requests=0):
         fuel_plan = plan_fuel_stops(
             current_fuel_l=vehicle.current_fuel_l,
             tank_capacity_l=vehicle.tank_capacity_l,
@@ -362,18 +379,20 @@ async def _run_trip_planning(
             destination_route_distance_km=route["distance_km"],
             station_to_station_distances_km=pairwise,
         )
-    fuel_calculation = calculate_fuel(
-        distance_km=route["distance_km"],
-        mileage_kmpl=vehicle.mileage_kmpl,
-        tank_capacity_l=vehicle.tank_capacity_l,
-        current_fuel_l=vehicle.current_fuel_l,
-        reserve_fraction=request.preferences.reserve_fraction,
-    )
+    with measure_stage("fuel_planner_execution"):
+        fuel_calculation = calculate_fuel(
+            distance_km=route["distance_km"],
+            mileage_kmpl=vehicle.mileage_kmpl,
+            tank_capacity_l=vehicle.tank_capacity_l,
+            current_fuel_l=vehicle.current_fuel_l,
+            reserve_fraction=request.preferences.reserve_fraction,
+        )
     return TripPlanningResult(
         route=route,
         places=tuple(places),
         fuel_calculation=fuel_calculation,
         fuel_plan=fuel_plan,
-        warnings=tuple(candidate_warnings + pair_warnings),
+        warnings=tuple(discovery_warnings + candidate_warnings + pair_warnings),
         evaluated_station_ids=tuple(item[0].stop_id for item in measured),
+        places_discovery_status=discovery_status,
     )

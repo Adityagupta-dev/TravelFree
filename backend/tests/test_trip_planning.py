@@ -1,10 +1,11 @@
 import logging
 
+import httpx
 import pytest
 
 from app import trip_planning
 from app.fuel import SequentialFuelPlan
-from app.places import OSMPlace, OverpassUnavailableError
+from app.places import OSMPlace, OverpassMalformedResponseError, OverpassUnavailableError
 from app.routing import RouteTableResult, RouteTableWaypoint, RoutingUnavailableError
 from app.schemas import TripPlanRequest
 
@@ -118,6 +119,22 @@ async def _return(value):
     return value
 
 
+def test_response_selection_matches_scalar_order_and_ties():
+    places = [station(4, 0.5), station(2, 0.5), station(1, 0), station(3, 1),
+              station(5, 0.25), station(6, 0.75)]
+    places.extend([places[0], station(7, 0.1)])
+    route = trip_planning.project_geometry(trip_planning.geojson_to_linestring(GEOMETRY))
+    distinct = list({place.stop_id: place for place in places}.values())
+    ordered = sorted(distinct, key=lambda p: (trip_planning.route_progress_km(route, p), p.stop_id))
+    expected = [ordered[round(i * (len(ordered) - 1) / 3)] for i in range(4)]
+    actual = trip_planning.select_places_for_response(places, GEOMETRY, limit=4)
+    assert actual == expected
+    assert all(a is b for a, b in zip(actual, expected))
+    assert trip_planning.select_places_for_response([], {}, limit=4) == []
+    assert trip_planning.select_places_for_response(places, {}, limit=20) == distinct
+    assert trip_planning.select_places_for_response(places, GEOMETRY, limit=1) == ordered[:1]
+
+
 @pytest.mark.asyncio
 async def test_successful_orchestration_builds_candidates_and_measures_adjacent_pair(monkeypatch):
     places = [station(1, 0.3), station(2, 0.7)]
@@ -131,6 +148,7 @@ async def test_successful_orchestration_builds_candidates_and_measures_adjacent_
     monkeypatch.setattr(trip_planning, "plan_fuel_stops", fake_planner)
     result = await trip_planning.plan_trip(request())
 
+    assert result.places_discovery_status == "available"
     assert result.evaluated_station_ids == ("node/1", "node/2")
     assert len(captured["station_candidates"]) == 2
     assert captured["station_candidates"][0].corridor_eligible is True
@@ -159,7 +177,7 @@ async def test_performance_logs_include_stage_timings_and_osrm_request_counts(mo
     messages = [record.getMessage() for record in caplog.records]
     for stage in (
         "original_route_retrieval",
-        "overpass_discovery",
+        "places_discovery",
         "geojson_to_linestring",
         "route_projection",
         "corridor_creation",
@@ -178,7 +196,7 @@ async def test_performance_logs_include_stage_timings_and_osrm_request_counts(mo
     geojson_log = next(message for message in messages if "stage=geojson_to_linestring " in message)
     assert "input_coordinates=2" in geojson_log
     assert "output_geometries=1" in geojson_log
-    overpass_log = next(message for message in messages if "stage=overpass_discovery " in message)
+    overpass_log = next(message for message in messages if "stage=places_discovery " in message)
     assert "discovered_places=1" in overpass_log
     place_projection_log = next(
         message for message in messages if "stage=place_projection " in message
@@ -297,12 +315,103 @@ async def test_table_provider_failure_preserves_per_station_warning_behavior(mon
 
 
 @pytest.mark.asyncio
-async def test_overpass_failure_propagates(monkeypatch):
+@pytest.mark.parametrize("message", [
+    "Overpass returned HTTP status 502.",
+    "Overpass request timed out.",
+    "Overpass request failed.",
+])
+@pytest.mark.parametrize("current_fuel", [10, 50])
+async def test_overpass_unavailable_returns_partial_plan_without_station_table(
+    monkeypatch, message, current_fuel
+):
     async def fail(*args):
-        raise OverpassUnavailableError("Overpass down")
+        raise OverpassUnavailableError(message)
+
+    async def unexpected_table(*args):
+        pytest.fail("No station table should be requested without discovered stations")
+
     monkeypatch.setattr(trip_planning, "get_route", lambda *_: _return(ROUTE))
     monkeypatch.setattr(trip_planning, "discover_places", fail)
-    with pytest.raises(OverpassUnavailableError, match="Overpass down"):
+    monkeypatch.setattr(trip_planning, "get_route_table", unexpected_table)
+    trip_request = request()
+    trip_request.vehicle.current_fuel_l = current_fuel
+    result = await trip_planning.plan_trip(trip_request)
+    assert result.route == ROUTE
+    assert result.places_discovery_status == "unavailable"
+    assert result.places == ()
+    assert result.evaluated_station_ids == ()
+    assert result.fuel_plan.recommendations == ()
+    assert result.fuel_calculation == trip_planning.calculate_fuel(
+        distance_km=ROUTE["distance_km"], mileage_kmpl=20,
+        tank_capacity_l=50, current_fuel_l=current_fuel,
+    )
+    assert result.warnings == (
+        "Place discovery is unavailable. Fuel-stop recommendations cannot be "
+        "established from mapped stations. Verify fuel availability before travelling.",
+    )
+    if current_fuel == 10:
+        assert result.fuel_plan.warnings
+        assert "does not establish" in result.fuel_plan.warnings[0]
+    else:
+        assert result.fuel_plan.warnings == ()
+
+
+@pytest.mark.asyncio
+async def test_empty_successful_discovery_is_available(monkeypatch):
+    await setup_mocks(monkeypatch, [])
+    result = await trip_planning.plan_trip(request())
+    assert result.places_discovery_status == "available"
+    assert result.warnings == ()
+
+
+@pytest.mark.asyncio
+async def test_later_segment_failure_discards_partial_discovery_and_skips_table(monkeypatch):
+    monkeypatch.delenv("TRAVELFREE_OSM_DATABASE", raising=False)
+    monkeypatch.setenv("TRAVELFREE_OVERPASS_FALLBACK", "true")
+    monkeypatch.setattr(trip_planning, "get_route", lambda *_: _return(ROUTE))
+    monkeypatch.setattr("app.geo.route_segment_bboxes", lambda geometry: [(18, 72, 19, 73)] * 2)
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        if len(requests) == 2:
+            return httpx.Response(502)
+        return httpx.Response(200, json={"elements": [
+            {"type": "node", "id": 1, "lat": 19, "lon": 72.9, "tags": {"amenity": "fuel"}},
+        ]})
+
+    client_class = httpx.AsyncClient
+    monkeypatch.setattr(
+        "app.places.httpx.AsyncClient",
+        lambda **kwargs: client_class(transport=httpx.MockTransport(respond), **kwargs),
+    )
+
+    async def unexpected_table(*args):
+        pytest.fail("No table request should be made after segment failure")
+
+    monkeypatch.setattr(trip_planning, "get_route_table", unexpected_table)
+    result = await trip_planning.plan_trip(request())
+    assert len(requests) == 2
+    assert result.route == ROUTE
+    assert result.places == ()
+    assert result.places_discovery_status == "unavailable"
+    assert result.evaluated_station_ids == ()
+    assert result.fuel_plan.recommendations == ()
+    assert any("Place discovery is unavailable" in warning for warning in result.warnings)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [
+    OverpassMalformedResponseError("Invalid provider data"),
+    ValueError("Unexpected programming error"),
+])
+async def test_discovery_non_availability_errors_propagate(monkeypatch, error):
+    async def fail(*args):
+        raise error
+
+    monkeypatch.setattr(trip_planning, "get_route", lambda *_: _return(ROUTE))
+    monkeypatch.setattr(trip_planning, "discover_places", fail)
+    with pytest.raises(type(error), match=str(error)):
         await trip_planning.plan_trip(request())
 
 

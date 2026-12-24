@@ -1,13 +1,17 @@
 """Helpers for discovering places near a route."""
 
 from dataclasses import dataclass
+import logging
 import math
+import re
+from time import perf_counter
 
 import httpx
 
 
 OVERPASS_URL = "https://overpass-api.de/api/interpreter"
 OVERPASS_TIMEOUT_SECONDS = 20.0
+logger = logging.getLogger(__name__)
 
 
 class OverpassError(Exception):
@@ -34,8 +38,32 @@ class OSMPlace:
     tags: dict[str, str]
 
 
+def _overpass_timeout_error(exc: httpx.TimeoutException, started: float) -> OverpassUnavailableError:
+    """Log timeout diagnostics without URLs, credentials or contact details."""
+    message = str(exc).replace("\r", " ").replace("\n", " ")
+    message = re.sub(r"(?i)\b(?:https?|socks[45]h?)://[^\s'\"<>]+", "[redacted URL]", message)
+    message = re.sub(
+        r"(?i)\b(?:proxy-authorization|authorization|set-cookie|cookie)\s*[:=].*",
+        "[redacted header]",
+        message,
+    )
+    message = re.sub(r"(?i)\bbearer\s+[^\s,;]+", "Bearer [redacted]", message)
+    message = re.sub(
+        r"(?i)\b(?:authorization|password|passwd|token|api[_-]?key|secret)\s*[:=]\s*[^\s,;]+",
+        "[redacted credential]",
+        message,
+    )
+    message = re.sub(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b", "[redacted email]", message)
+    logger.warning(
+        "Overpass timeout type=%s endpoint=%s duration_seconds=%.3f timeout_seconds=%.1f message=%s",
+        type(exc).__name__, OVERPASS_URL, perf_counter() - started, OVERPASS_TIMEOUT_SECONDS, message,
+    )
+    return OverpassUnavailableError("Overpass request timed out.")
+
+
 async def fetch_overpass(query: str) -> dict:
     """POST an Overpass query and return its JSON object response."""
+    started = perf_counter()
     try:
         async with httpx.AsyncClient(
             timeout=OVERPASS_TIMEOUT_SECONDS,
@@ -46,9 +74,51 @@ async def fetch_overpass(query: str) -> dict:
         ) as client:
             response = await client.post(OVERPASS_URL, content=query)
             response.raise_for_status()
+    except httpx.ConnectTimeout as exc:
+        raise _overpass_timeout_error(exc, started) from exc
+    except httpx.ReadTimeout as exc:
+        raise _overpass_timeout_error(exc, started) from exc
+    except httpx.WriteTimeout as exc:
+        raise _overpass_timeout_error(exc, started) from exc
+    except httpx.PoolTimeout as exc:
+        raise _overpass_timeout_error(exc, started) from exc
     except httpx.TimeoutException as exc:
-        raise OverpassUnavailableError("Overpass request timed out.") from exc
+        raise _overpass_timeout_error(exc, started) from exc
     except httpx.HTTPStatusError as exc:
+        from datetime import timezone
+        from email.utils import format_datetime, parsedate_to_datetime
+
+        status = exc.response.status_code
+        if status == 429:
+            classification = "rate_limited"
+        elif status == 502:
+            classification = "bad_gateway"
+        elif status == 503:
+            classification = "service_unavailable"
+        elif 400 <= status < 500:
+            classification = "client_error"
+        elif 500 <= status < 600:
+            classification = "server_error"
+        else:
+            classification = "unexpected_status"
+
+        retry_after = None
+        value = exc.response.headers.get("Retry-After", "").strip()
+        if value and len(value) <= 128:
+            if value.isascii() and value.isdigit() and len(value) <= 9:
+                retry_after = str(int(value))
+            else:
+                try:
+                    date = parsedate_to_datetime(value)
+                    if date.tzinfo is not None:
+                        retry_after = format_datetime(date.astimezone(timezone.utc), usegmt=True)
+                except (TypeError, ValueError, OverflowError):
+                    pass
+
+        logger.warning(
+            "Overpass HTTP failure status=%d duration_seconds=%.3f classification=%s retry_after=%s",
+            status, perf_counter() - started, classification, retry_after,
+        )
         raise OverpassUnavailableError(
             f"Overpass returned HTTP status {exc.response.status_code}."
         ) from exc
@@ -72,15 +142,15 @@ async def fetch_overpass(query: str) -> dict:
 def get_overpass_elements(data: dict) -> list[dict]:
     """Validate an Overpass response and return its element dictionaries."""
     if not isinstance(data, dict):
-        raise ValueError("Overpass response must be a dictionary")
+        raise OverpassMalformedResponseError("Overpass response must be a dictionary")
     if "elements" not in data:
-        raise ValueError("Overpass response must contain an 'elements' key")
+        raise OverpassMalformedResponseError("Overpass response must contain an 'elements' key")
 
     elements = data["elements"]
     if not isinstance(elements, list):
-        raise ValueError("Overpass response 'elements' must be a list")
+        raise OverpassMalformedResponseError("Overpass response 'elements' must be a list")
     if any(not isinstance(element, dict) for element in elements):
-        raise ValueError("Every Overpass element must be a dictionary")
+        raise OverpassMalformedResponseError("Every Overpass element must be a dictionary")
 
     return elements
 
@@ -163,11 +233,45 @@ def parse_overpass_response(data: dict) -> list[OSMPlace]:
 
 
 async def discover_places(geometry: dict) -> list[OSMPlace]:
-    """Fetch and parse OSM candidates within a route's bounding box."""
-    bbox = route_bbox(geometry)
-    query = build_overpass_query(bbox)
-    response = await fetch_overpass(query)
-    return parse_overpass_response(response)
+    """Fetch route-segment boxes sequentially, returning unique places on success."""
+    # geo also uses OSMPlace, so import the geometry helper after module loading.
+    from app.geo import route_segment_bboxes
+
+    started = perf_counter()
+    unique: dict[str, OSMPlace] = {}
+    completed = False
+    try:
+        boxes = route_segment_bboxes(geometry)
+        logger.info("overpass discovery route_segments=%d", len(boxes))
+        for index, bbox in enumerate(boxes, start=1):
+            south, west, north, east = bbox
+            query = build_overpass_query(bbox)
+            segment_started = perf_counter()
+            request_duration = None
+            element_count = None
+            try:
+                try:
+                    response = await fetch_overpass(query)
+                finally:
+                    request_duration = perf_counter() - segment_started
+                parsed = parse_overpass_response(response)
+                element_count = len(response["elements"])
+                for place in parsed:
+                    unique.setdefault(place.stop_id, place)
+            finally:
+                logger.info(
+                    "overpass segment=%d total_segments=%d width_degrees=%.6f "
+                    "height_degrees=%.6f duration_seconds=%.6f elements_returned=%s",
+                    index, len(boxes), east - west, north - south,
+                    request_duration, element_count,
+                )
+        completed = True
+        return list(unique.values())
+    finally:
+        logger.info(
+            "overpass discovery duration_seconds=%.6f unique_places=%d completed=%s",
+            perf_counter() - started, len(unique), completed,
+        )
 
 
 def route_bbox(
@@ -271,7 +375,7 @@ def build_overpass_query(
         "[out:json][timeout:25];\n"
         "(\n"
         f'  nwr["amenity"="fuel"]({bounds});\n'
-        f'  nwr["amenity"~"restaurant|cafe"]({bounds});\n'
+        f'  nwr["amenity"~"^(restaurant|cafe)$"]({bounds});\n'
         f'  nwr["tourism"="viewpoint"]({bounds});\n'
         ");\n"
         "out center tags;"

@@ -1,17 +1,108 @@
 import pytest
 from pyproj import Transformer
+from shapely import segmentize, transform
 from shapely.geometry import LineString, Point, Polygon, box
 from shapely.geometry.base import BaseGeometry
+from shapely.ops import unary_union
 
 from app.geo import (
     _project_place_points,
+    batch_route_progress_km,
     create_route_corridor,
     filter_places_near_route,
     geojson_to_linestring,
     project_geometry,
     route_progress_km,
+    route_segment_bboxes,
 )
 from app.places import OSMPlace
+
+
+def geographic_geometry(projected_coordinates):
+    inverse = Transformer.from_crs("EPSG:32643", "EPSG:4326", always_xy=True)
+    return {
+        "type": "LineString",
+        "coordinates": [list(inverse.transform(x, y)) for x, y in projected_coordinates],
+    }
+
+
+def bbox_polygon(bbox):
+    south, west, north, east = bbox
+    return box(west, south, east, north)
+
+
+def test_segment_boxes_follow_distance_and_cover_full_corridor():
+    # The vertices are deliberately unevenly spaced.
+    geometry = geographic_geometry([
+        (500_000, 2_100_000), (501_000, 2_100_000),
+        (580_000, 2_100_000), (650_000, 2_100_000),
+    ])
+    boxes = route_segment_bboxes(geometry)
+    assert len(boxes) == 3
+    assert all(-90 <= s < n <= 90 and -180 <= w < e <= 180 for s, w, n, e in boxes)
+    projected = project_geometry(geojson_to_linestring(geometry))
+    inverse = Transformer.from_crs("EPSG:32643", "EPSG:4326", always_xy=True)
+    full_corridor = transform(
+        segmentize(create_route_corridor(projected), 100),
+        inverse.transform, interleaved=False,
+    )
+    coverage = unary_union([bbox_polygon(bbox) for bbox in boxes])
+    assert coverage.covers(full_corridor)
+    for fraction in (0, 1 / 3, 2 / 3, 1):
+        join = projected.interpolate(fraction, normalized=True)
+        assert coverage.covers(Point(*inverse.transform(join.x, join.y)))
+    # Joins are covered by both neighbouring boxes.
+    assert bbox_polygon(boxes[0]).intersects(bbox_polygon(boxes[1]))
+    assert bbox_polygon(boxes[1]).intersects(bbox_polygon(boxes[2]))
+
+
+def test_segment_boxes_short_route_with_repeated_vertices():
+    geometry = geographic_geometry([
+        (500_000, 2_100_000), (500_000, 2_100_000), (510_000, 2_100_000),
+    ])
+    assert len(route_segment_bboxes(geometry)) == 1
+
+
+def test_segment_boxes_long_route_use_metric_distance():
+    geometry = geographic_geometry([(500_000, 2_100_000), (800_000, 2_100_000)])
+    assert len(route_segment_bboxes(geometry)) == 5
+
+
+def test_segment_boxes_cover_bent_route_and_join_buffers():
+    geometry = geographic_geometry([
+        (500_000, 2_100_000), (550_000, 2_100_000),
+        (550_000, 2_150_000), (500_000, 2_150_000),
+    ])
+    projected = project_geometry(geojson_to_linestring(geometry))
+    inverse = Transformer.from_crs("EPSG:32643", "EPSG:4326", always_xy=True)
+    full_corridor = transform(
+        segmentize(create_route_corridor(projected), 100),
+        inverse.transform, interleaved=False,
+    )
+    boxes = route_segment_bboxes(geometry)
+    assert len(boxes) == 3
+    assert unary_union([bbox_polygon(bbox) for bbox in boxes]).covers(full_corridor)
+
+
+@pytest.mark.parametrize("geometry", [
+    None, {}, {"type": "Point", "coordinates": [72, 19]},
+    {"type": "LineString", "coordinates": []},
+    {"type": "LineString", "coordinates": [[72, 19], [72, 19]]},
+    {"type": "LineString", "coordinates": [[72, 19], [float("nan"), 19]]},
+    {"type": "LineString", "coordinates": [[179, 19], [-179, 19]]},
+])
+def test_segment_boxes_reject_invalid_routes(geometry):
+    with pytest.raises(ValueError):
+        route_segment_bboxes(geometry)
+
+
+@pytest.mark.parametrize("value", [0, -1, True, "5000", float("inf"), float("nan")])
+def test_segment_boxes_reject_invalid_sizes(value):
+    geometry = {"type": "LineString", "coordinates": [[72.8, 19], [73, 19]]}
+    with pytest.raises(ValueError):
+        route_segment_bboxes(geometry, segment_length_m=value)
+    with pytest.raises(ValueError):
+        route_segment_bboxes(geometry, buffer_distance_m=value)
 
 
 def make_place(
@@ -324,3 +415,45 @@ def test_route_progress_rejects_non_osmplace_station():
 
     with pytest.raises(ValueError, match="OSMPlace"):
         route_progress_km(route, {"longitude": 73.0, "latitude": 19.0})
+
+
+def test_batch_progress_matches_scalar_including_endpoints_and_duplicates():
+    geometry = {"type": "LineString", "coordinates": [
+        [72.88, 19.07], [73.1, 18.8], [73.83, 15.49],
+    ]}
+    places = [
+        make_place("node/1", 72.88, 19.07),
+        make_place("node/2", 73.83, 15.49),
+        make_place("node/3", 73.1, 18.8),
+        make_place("node/4", 73.1, 18.8),
+        make_place("node/5", 73.4, 18.2),  # Off the route.
+    ]
+    route = project_geometry(geojson_to_linestring(geometry))
+    expected = [route_progress_km(route, place) for place in places]
+    actual = batch_route_progress_km(geometry, places)
+    assert actual == pytest.approx(expected, abs=1e-8)
+    assert actual[0] == pytest.approx(0, abs=1e-8)
+    assert actual[1] == pytest.approx(route.length / 1000, abs=1e-8)
+    assert actual[2] == actual[3]
+    assert batch_route_progress_km(geometry, places[:1]) == pytest.approx(expected[:1])
+    assert batch_route_progress_km({}, []) == []
+
+
+@pytest.mark.parametrize("longitude,latitude", [
+    ("73", 19), (True, 19), (73, False), (float("nan"), 19),
+    (73, float("inf")), (181, 19), (73, -91), (10**500, 19),
+])
+def test_batch_progress_rejects_invalid_places(longitude, latitude):
+    geometry = {"type": "LineString", "coordinates": [[72.88, 19.07], [73.1, 18.8]]}
+    with pytest.raises(ValueError, match="station"):
+        batch_route_progress_km(geometry, [make_place("node/1", longitude, latitude)])
+
+
+def test_batch_progress_rejects_invalid_route_and_place_type():
+    place = make_place("node/1", 73, 19)
+    with pytest.raises(ValueError):
+        batch_route_progress_km({"type": "Point", "coordinates": [73, 19]}, [place])
+    with pytest.raises(ValueError):
+        batch_route_progress_km({"type": "LineString", "coordinates": [[73, 19], [73, 19]]}, [place])
+    with pytest.raises(ValueError, match="OSMPlace"):
+        batch_route_progress_km({}, [{}])

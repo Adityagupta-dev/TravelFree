@@ -2,7 +2,7 @@ import httpx
 import pytest
 import pytest_asyncio
 
-from app import main
+from app import main, places as places_service, trip_planning
 from app.fuel import FuelResult, FuelStopRecommendation, SequentialFuelPlan
 from app.places import (
     OSMPlace,
@@ -106,6 +106,7 @@ async def test_complete_response_maps_required_optional_stops_and_signed_detour(
 
     assert response.status_code == 200
     payload = response.json()
+    assert payload["places_discovery_status"] == "available"
     assert payload["route"]["distance_km"] == 541.0
     assert payload["route"]["duration_minutes"] == 500.0
     assert payload["fuel_analysis"]["safe_range_km"] == 100.0
@@ -162,6 +163,56 @@ async def test_no_discovered_places_returns_empty_list(monkeypatch, client):
     response = await client.post("/api/trip/plan", json=request_body())
     assert response.status_code == 200
     assert response.json()["places"] == []
+    assert response.json()["places_discovery_status"] == "available"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("current_fuel", [10, 50])
+async def test_unavailable_discovery_returns_explicit_partial_response(monkeypatch, client, current_fuel):
+    monkeypatch.delenv("TRAVELFREE_OSM_DATABASE", raising=False)
+    monkeypatch.setenv("TRAVELFREE_OVERPASS_FALLBACK", "true")
+    async def route(*args):
+        return {**ROUTE, "waypoints": None}
+
+    async def unavailable(*args):
+        raise OverpassUnavailableError("Overpass request timed out.")
+
+    async def unexpected_table(*args):
+        pytest.fail("No station table request expected")
+
+    monkeypatch.setattr(trip_planning, "get_route", route)
+    monkeypatch.setattr(places_service, "fetch_overpass", unavailable)
+    monkeypatch.setattr(trip_planning, "get_route_table", unexpected_table)
+    body = request_body()
+    body["vehicle"]["current_fuel_l"] = current_fuel
+    response = await client.post("/api/trip/plan", json=body)
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["places_discovery_status"] == "unavailable"
+    assert payload["route"]["distance_km"] == 541.0
+    assert payload["fuel_analysis"]["estimated_fuel_required_l"] == pytest.approx(541 / 20)
+    assert payload["places"] == []
+    assert payload["fuel_analysis"]["recommended_stops"] == []
+    assert any("Place discovery is unavailable" in warning for warning in payload["warnings"])
+    assert any("does not establish" in warning for warning in payload["warnings"]) == (current_fuel == 10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [{}, {"elements": None}, {"elements": [None]}])
+async def test_malformed_overpass_structure_returns_502(monkeypatch, client, payload):
+    monkeypatch.delenv("TRAVELFREE_OSM_DATABASE", raising=False)
+    monkeypatch.setenv("TRAVELFREE_OVERPASS_FALLBACK", "true")
+    async def route(*args):
+        return {**ROUTE, "waypoints": None}
+
+    async def malformed(*args):
+        return payload
+
+    monkeypatch.setattr(trip_planning, "get_route", route)
+    monkeypatch.setattr(places_service, "fetch_overpass", malformed)
+    response = await client.post("/api/trip/plan", json=request_body())
+    assert response.status_code == 502
+    assert "Overpass" in response.json()["detail"]
 
 
 @pytest.mark.parametrize(
@@ -192,6 +243,39 @@ async def test_existing_request_validation_and_health_route_remain(monkeypatch, 
     health = await client.get("/api/health")
     assert health.status_code == 200
     assert health.json()["status"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_cors_allows_local_frontend_preflight_and_response(client):
+    origin = "http://localhost:5173"
+    preflight = await client.options(
+        "/api/trip/plan",
+        headers={
+            "Origin": origin,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type",
+        },
+    )
+    assert preflight.status_code == 200
+    assert preflight.headers["access-control-allow-origin"] == origin
+    assert "POST" in preflight.headers["access-control-allow-methods"]
+    assert "content-type" in preflight.headers["access-control-allow-headers"].lower()
+    response = await client.get("/api/health", headers={"Origin": origin})
+    assert response.headers["access-control-allow-origin"] == origin
+
+
+@pytest.mark.asyncio
+async def test_cors_rejects_unknown_origin(client):
+    response = await client.options(
+        "/api/trip/plan",
+        headers={
+            "Origin": "https://example.com",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type",
+        },
+    )
+    assert response.status_code == 400
+    assert "access-control-allow-origin" not in response.headers
 
 
 async def _return(value):

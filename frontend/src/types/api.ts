@@ -1,0 +1,69 @@
+import type { FuelType } from './trip'
+
+export type { FuelType } from './trip'
+export type StopKind = 'required' | 'optional'
+export type PlacesDiscoveryStatus = 'available' | 'unavailable'
+
+export interface VehicleInput {
+  type?: string
+  fuel_type?: FuelType
+  mileage_kmpl: number
+  tank_capacity_l: number
+  current_fuel_l: number
+}
+
+export interface PreferencesInput {
+  reserve_fraction?: number
+  max_detour_minutes?: number
+  interests?: string[]
+}
+
+export interface TripPlanRequest {
+  origin: string
+  destination: string
+  departure_time?: string | null
+  vehicle: VehicleInput
+  preferences?: PreferencesInput
+}
+
+export interface RouteResult {
+  distance_km: number
+  duration_minutes: number
+  geometry: Record<string, unknown>
+}
+
+export interface PlaceResult {
+  stop_id: string
+  name: string | null
+  category: string
+  latitude: number
+  longitude: number
+}
+
+export interface FuelStopResult {
+  station: PlaceResult
+  stop_kind: StopKind
+  route_progress_km: number
+  detour_distance_km: number
+  detour_duration_seconds: number
+  fuel_on_arrival_l: number
+  refill_assumption: string
+  reason: string
+}
+
+export interface FuelAnalysis {
+  safe_range_km: number
+  estimated_fuel_required_l: number
+  additional_fuel_required_l: number
+  recommended_stops: FuelStopResult[]
+  warnings: string[]
+}
+
+export interface TripPlanResponse {
+  places_discovery_status: PlacesDiscoveryStatus
+  route: RouteResult
+  fuel_analysis: FuelAnalysis
+  places: PlaceResult[]
+  itinerary: Record<string, unknown>
+  warnings: string[]
+}

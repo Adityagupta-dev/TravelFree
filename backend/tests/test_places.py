@@ -1,4 +1,6 @@
+import logging
 import math
+import re
 
 import httpx
 import pytest
@@ -139,7 +141,7 @@ def test_build_overpass_query_includes_expected_categories_and_bbox_order():
 
     assert "[out:json][timeout:25];" in query
     assert 'nwr["amenity"="fuel"](18.6,72.7,19.2,73.3);' in query
-    assert 'nwr["amenity"~"restaurant|cafe"](18.6,72.7,19.2,73.3);' in query
+    assert 'nwr["amenity"~"^(restaurant|cafe)$"](18.6,72.7,19.2,73.3);' in query
     assert 'nwr["tourism"="viewpoint"](18.6,72.7,19.2,73.3);' in query
     assert query.endswith("out center tags;")
 
@@ -192,24 +194,24 @@ def test_get_overpass_elements_accepts_empty_list():
 
 @pytest.mark.parametrize("data", [None, [], "response", 42])
 def test_get_overpass_elements_rejects_non_dictionary_response(data):
-    with pytest.raises(ValueError, match="response must be a dictionary"):
+    with pytest.raises(OverpassMalformedResponseError, match="response must be a dictionary"):
         get_overpass_elements(data)
 
 
 def test_get_overpass_elements_rejects_missing_elements_key():
-    with pytest.raises(ValueError, match="elements.*key"):
+    with pytest.raises(OverpassMalformedResponseError, match="elements.*key"):
         get_overpass_elements({"version": 0.6})
 
 
 @pytest.mark.parametrize("elements", [None, {}, "not a list", 1])
 def test_get_overpass_elements_rejects_non_list_elements(elements):
-    with pytest.raises(ValueError, match="elements.*list"):
+    with pytest.raises(OverpassMalformedResponseError, match="elements.*list"):
         get_overpass_elements({"elements": elements})
 
 
 @pytest.mark.parametrize("elements", [[None], [1], ["element"], [{}, "invalid"]])
 def test_get_overpass_elements_rejects_non_dictionary_element(elements):
-    with pytest.raises(ValueError, match="Every Overpass element"):
+    with pytest.raises(OverpassMalformedResponseError, match="Every Overpass element"):
         get_overpass_elements({"elements": elements})
 
 
@@ -367,7 +369,7 @@ def test_parse_overpass_response_accepts_empty_elements():
 
 @pytest.mark.parametrize("data", [None, [], {}, {"elements": None}, {"elements": [None]}])
 def test_parse_overpass_response_rejects_invalid_outer_structure(data):
-    with pytest.raises(ValueError):
+    with pytest.raises(OverpassMalformedResponseError):
         parse_overpass_response(data)
 
 
@@ -434,24 +436,103 @@ async def test_fetch_overpass_posts_query_and_returns_json(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_fetch_overpass_maps_http_status_error(monkeypatch):
+@pytest.mark.parametrize("status", [429, 502])
+async def test_fetch_overpass_maps_http_status_error(monkeypatch, status):
     request = httpx.Request("POST", "https://overpass-api.de/api/interpreter")
-    response = httpx.Response(429, request=request)
-    error = httpx.HTTPStatusError("Too Many Requests", request=request, response=response)
+    response = httpx.Response(status, request=request)
+    error = httpx.HTTPStatusError("Provider error", request=request, response=response)
     client = MockOverpassClient(response=MockOverpassResponse(error=error))
     monkeypatch.setattr("app.places.httpx.AsyncClient", lambda **kwargs: client)
 
-    with pytest.raises(OverpassUnavailableError, match="HTTP status 429"):
+    with pytest.raises(OverpassUnavailableError, match=f"HTTP status {status}"):
         await fetch_overpass("query")
 
 
 @pytest.mark.asyncio
-async def test_fetch_overpass_maps_timeout(monkeypatch):
-    client = MockOverpassClient(error=httpx.ReadTimeout("late"))
+@pytest.mark.parametrize(("status", "classification"), [
+    (429, "rate_limited"),
+    (502, "bad_gateway"),
+    (503, "service_unavailable"),
+    (404, "client_error"),
+    (500, "server_error"),
+    (302, "unexpected_status"),
+])
+@pytest.mark.parametrize(("retry_header", "expected_retry"), [
+    ("120", "120"),
+    ("Wed, 21 Oct 2015 07:28:00 GMT", "Wed, 21 Oct 2015 07:28:00 GMT"),
+    ("secret-token-value", "None"),
+    ("9" * 200, "None"),
+    (None, "None"),
+])
+async def test_fetch_overpass_logs_safe_status_diagnostics(
+    monkeypatch, caplog, status, classification, retry_header, expected_retry
+):
+    request = httpx.Request("POST", "https://overpass-api.de/api/interpreter")
+    headers = {} if retry_header is None else {"Retry-After": retry_header}
+    response = httpx.Response(
+        status, request=request, headers=headers, text="private upstream body"
+    )
+    error = httpx.HTTPStatusError("private upstream body", request=request, response=response)
+    client = MockOverpassClient(response=MockOverpassResponse(error=error))
     monkeypatch.setattr("app.places.httpx.AsyncClient", lambda **kwargs: client)
 
-    with pytest.raises(OverpassUnavailableError, match="timed out"):
-        await fetch_overpass("query")
+    logger = logging.getLogger("app.places")
+    monkeypatch.setattr(logger, "propagate", False)
+    logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger="app.places"):
+            with pytest.raises(OverpassUnavailableError, match=f"HTTP status {status}") as caught:
+                await fetch_overpass("private query")
+    finally:
+        logger.removeHandler(caplog.handler)
+
+    assert caught.value.__cause__ is error
+    message = next(record.getMessage() for record in caplog.records if record.name == "app.places")
+    assert f"status={status}" in message
+    assert "duration_seconds=" in message
+    assert f"classification={classification}" in message
+    assert f"retry_after={expected_retry}" in message
+    for sensitive in ("private upstream body", "private query", "secret-token-value"):
+        assert sensitive not in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout_type", [
+    httpx.ConnectTimeout,
+    httpx.ReadTimeout,
+    httpx.WriteTimeout,
+    httpx.PoolTimeout,
+    httpx.TimeoutException,
+])
+async def test_fetch_overpass_logs_and_chains_timeout(monkeypatch, caplog, timeout_type):
+    error = timeout_type(
+        "late https://user:password@example.com/path token=secret-value contact=person@example.com "
+        "Authorization: Basic encoded-credential"
+    )
+    client = MockOverpassClient(error=error)
+    monkeypatch.setattr("app.places.httpx.AsyncClient", lambda **kwargs: client)
+
+    logger = logging.getLogger("app.places")
+    monkeypatch.setattr(logger, "propagate", False)
+    logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger="app.places"):
+            with pytest.raises(OverpassUnavailableError, match="timed out") as caught:
+                await fetch_overpass("private query")
+    finally:
+        logger.removeHandler(caplog.handler)
+
+    assert caught.value.__cause__ is error
+    message = next(record.getMessage() for record in caplog.records if record.name == "app.places")
+    assert f"type={timeout_type.__name__}" in message
+    assert "endpoint=https://overpass-api.de/api/interpreter" in message
+    assert "duration_seconds=" in message
+    assert "timeout_seconds=20.0" in message
+    assert "message=late" in message
+    for sensitive in (
+        "user:password", "example.com", "secret-value", "person@", "private query", "encoded-credential",
+    ):
+        assert sensitive not in message
 
 
 @pytest.mark.asyncio
@@ -482,9 +563,9 @@ async def test_discover_places_composes_helpers_and_returns_places(monkeypatch):
     )]
     observed = {}
 
-    def fake_route_bbox(received_geometry):
+    def fake_route_segment_bboxes(received_geometry):
         observed["geometry"] = received_geometry
-        return (18.9, 72.7, 19.3, 73.1)
+        return [(18.9, 72.7, 19.3, 73.1)]
 
     def fake_build_query(bbox):
         observed["bbox"] = bbox
@@ -498,7 +579,7 @@ async def test_discover_places_composes_helpers_and_returns_places(monkeypatch):
         observed["response"] = response
         return expected_places
 
-    monkeypatch.setattr("app.places.route_bbox", fake_route_bbox)
+    monkeypatch.setattr("app.geo.route_segment_bboxes", fake_route_segment_bboxes)
     monkeypatch.setattr("app.places.build_overpass_query", fake_build_query)
     monkeypatch.setattr("app.places.fetch_overpass", fake_fetch)
     monkeypatch.setattr("app.places.parse_overpass_response", fake_parse)
@@ -520,8 +601,8 @@ async def test_discover_places_propagates_provider_failure(monkeypatch):
         raise OverpassUnavailableError("Overpass request timed out.")
 
     monkeypatch.setattr(
-        "app.places.route_bbox",
-        lambda geometry: (18.9, 72.7, 19.3, 73.1),
+        "app.geo.route_segment_bboxes",
+        lambda geometry: [(18.9, 72.7, 19.3, 73.1)],
     )
     monkeypatch.setattr("app.places.build_overpass_query", lambda bbox: "mock query")
     monkeypatch.setattr("app.places.fetch_overpass", fail_fetch)
@@ -529,3 +610,63 @@ async def test_discover_places_propagates_provider_failure(monkeypatch):
     geometry = {"type": "LineString", "coordinates": [[72.8, 19.0], [73.0, 19.2]]}
     with pytest.raises(OverpassUnavailableError, match="timed out"):
         await discover_places(geometry)
+
+
+@pytest.mark.asyncio
+async def test_segment_discovery_deduplicates_all_osm_types(monkeypatch, caplog):
+    boxes = [(18.9, 72.7, 19.2, 73.0), (18.7, 72.9, 19.0, 73.2)]
+    monkeypatch.setattr("app.geo.route_segment_bboxes", lambda geometry: boxes)
+    elements = [
+        {"type": "node", "id": 1, "lat": 19.0, "lon": 72.9, "tags": {"amenity": "fuel"}},
+        {"type": "way", "id": 1, "center": {"lat": 19.0, "lon": 72.9}, "tags": {"amenity": "fuel"}},
+        {"type": "relation", "id": 1, "center": {"lat": 19.0, "lon": 72.9}, "tags": {"amenity": "fuel"}},
+    ]
+    requests = []
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(200, json={"elements": elements[:2] if len(requests) == 1 else elements})
+
+    client_class = httpx.AsyncClient
+    monkeypatch.setattr(
+        "app.places.httpx.AsyncClient",
+        lambda **kwargs: client_class(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    with caplog.at_level(logging.INFO, logger="app.places"):
+        result = await discover_places({"type": "LineString"})
+    assert [place.stop_id for place in result] == ["node/1", "way/1", "relation/1"]
+    assert len(requests) == 2
+    assert all(request.method == "POST" for request in requests)
+    assert "18.9,72.7,19.2,73.0" in requests[0].content.decode()
+    assert "18.7,72.9,19.0,73.2" in requests[1].content.decode()
+    assert any("unique_places=3 completed=True" in record.message for record in caplog.records)
+
+
+def test_query_keeps_nwr_fuel_and_exact_food_categories():
+    query = build_overpass_query((18.9, 72.7, 19.2, 73.0))
+    assert 'nwr["amenity"="fuel"]' in query
+    assert 'nwr["tourism"="viewpoint"]' in query
+    pattern = re.search(r'nwr\["amenity"~"([^"]+)"\]', query).group(1)
+    assert all(re.search(pattern, value) for value in ("restaurant", "cafe"))
+    assert not any(re.search(pattern, value) for value in ("fast_food", "restaurant;bar", "cafeteria"))
+
+
+@pytest.mark.asyncio
+async def test_segment_failure_does_not_return_partial_places_or_request_later_segments(monkeypatch):
+    monkeypatch.setattr("app.geo.route_segment_bboxes", lambda geometry: [(18, 72, 19, 73)] * 3)
+    requests = []
+    def respond(request):
+        requests.append(request)
+        if len(requests) == 2:
+            return httpx.Response(503)
+        return httpx.Response(200, json={"elements": [
+            {"type": "node", "id": 1, "lat": 19, "lon": 72.9, "tags": {"amenity": "fuel"}},
+        ]})
+
+    client_class = httpx.AsyncClient
+    monkeypatch.setattr(
+        "app.places.httpx.AsyncClient",
+        lambda **kwargs: client_class(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    with pytest.raises(OverpassUnavailableError, match="503"):
+        await discover_places({"type": "LineString"})
+    assert len(requests) == 2

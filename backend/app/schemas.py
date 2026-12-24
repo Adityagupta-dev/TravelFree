@@ -20,6 +20,7 @@ def _finite_numeric(value):
 
 FiniteNumber = Annotated[float, BeforeValidator(_finite_numeric)]
 NonNegativeNumber = Annotated[FiniteNumber, Field(ge=0)]
+PlacesDiscoveryStatus = Literal["available", "unavailable"]
 
 
 class VehicleInput(BaseModel):
@@ -95,6 +96,7 @@ class FuelAnalysis(BaseModel):
 class TripPlanResponse(BaseModel):
     route: RouteResult
     fuel_analysis: FuelAnalysis
+    places_discovery_status: PlacesDiscoveryStatus
     places: list[PlaceResult] = Field(default_factory=list)
     itinerary: dict = Field(default_factory=lambda: {"summary": "", "stops": []})
     warnings: list[str] = Field(default_factory=list)

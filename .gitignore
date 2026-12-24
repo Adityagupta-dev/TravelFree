@@ -22,3 +22,10 @@ dist/
 *.log
 .DS_Store
 Thumbs.db
+
+# Local OSM extracts and generated ingestion datasets
+*.pbf
+*.jsonl
+*.sqlite
+*.sqlite3
+*.db
