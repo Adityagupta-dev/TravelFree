@@ -3,9 +3,7 @@
 TravelFree is an Indian road-trip co-pilot. It combines route planning, vehicle-aware fuel recommendations, mapped places and a deterministic itinerary in a React web app.
 
 > **Screenshot:**
-<img width="1497" height="866" alt="image" src="https://github.com/user-attachments/assets/b94788d2-f1c7-40ac-946d-297b03087656" />
-<img width="950" height="865" alt="image" src="https://github.com/user-attachments/assets/3fb558f4-e9f6-488b-ae0c-9d75602553df" />
-<img width="812" height="622" alt="image" src="https://github.com/user-attachments/assets/5d4c3aa4-3bbc-48e3-b7c6-8345ef9ff229" />
+<img width="1497" height="866" alt="image" src="https://github.com/user-attachments/assets/b94788d2-f1c7-40ac-946d-297b03087656" /> <img width="950" height="865" alt="image" src="https://github.com/user-attachments/assets/3fb558f4-e9f6-488b-ae0c-9d75602553df" /> <img width="812" height="622" alt="image" src="https://github.com/user-attachments/assets/5d4c3aa4-3bbc-48e3-b7c6-8345ef9ff229" />
 
 
 
