@@ -4,6 +4,8 @@ from pydantic import ValidationError
 from app.schemas import (
     FuelAnalysis,
     FuelStopResult,
+    ItineraryResult,
+    ItineraryStop,
     PlaceResult,
     TripPlanRequest,
     TripPlanResponse,
@@ -65,6 +67,63 @@ def test_typed_response_models_serialize_nested_place_and_fuel_stop():
     # Signed detour differences are retained as reported by OSRM.
     assert dumped["fuel_analysis"]["recommended_stops"][0]["detour_distance_km"] == -0.5
     assert dumped["itinerary"] == {"summary": "", "stops": []}
+
+
+def test_typed_itinerary_response_serializes_route_order_and_unknown_detours():
+    data = valid_trip_response()
+    data["itinerary"] = {
+        "summary": "Balanced itinerary with one non-fuel stop.",
+        "stops": [{
+            "stop_id": "way/456",
+            "name": "Fort",
+            "category": "historical_attraction",
+            "latitude": 18.5,
+            "longitude": 73.8,
+            "sequence": 1,
+            "route_progress_km": 125.4,
+        }],
+    }
+
+    response = TripPlanResponse.model_validate(data)
+    dumped = response.model_dump()
+
+    assert isinstance(response.itinerary, ItineraryResult)
+    assert isinstance(response.itinerary.stops[0], ItineraryStop)
+    assert dumped["itinerary"]["stops"][0]["route_progress_km"] == 125.4
+    assert dumped["itinerary"]["stops"][0]["detour_distance_km"] is None
+    assert dumped["itinerary"]["stops"][0]["detour_duration_seconds"] is None
+
+
+def test_itinerary_detour_duration_preserves_signed_measurement():
+    data = valid_trip_response()
+    data["itinerary"] = {
+        "summary": "Individually measured detour.",
+        "stops": [{
+            "stop_id": "node/789",
+            "category": "cafe",
+            "latitude": 18.5,
+            "longitude": 73.8,
+            "sequence": 1,
+            "route_progress_km": 125.4,
+            "detour_distance_km": -0.2,
+            "detour_duration_seconds": -12.0,
+        }],
+    }
+
+    stop = TripPlanResponse.model_validate(data).itinerary.stops[0]
+
+    assert stop.detour_distance_km == -0.2
+    assert stop.detour_duration_seconds == -12.0
+
+
+@pytest.mark.parametrize("category", [
+    "fuel", "restaurant", "cafe", "viewpoint", "historical_attraction",
+    "natural_attraction", "tourist_attraction",
+])
+def test_place_response_accepts_all_supported_categories(category):
+    data = valid_place()
+    data["category"] = category
+    assert PlaceResult.model_validate(data).category == category
 
 
 @pytest.mark.parametrize("stop_kind", ["mandatory", "", "REQUIRED", None])

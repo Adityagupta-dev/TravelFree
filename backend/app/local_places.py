@@ -8,8 +8,8 @@ import sqlite3
 from app.places import OSMPlace, parse_osm_element
 from app.performance import measure_stage
 
-SCHEMA_VERSION = 2
-READABLE_SCHEMA_VERSIONS = (1, SCHEMA_VERSION)
+SCHEMA_VERSION = 3
+READABLE_SCHEMA_VERSIONS = (1, 2, SCHEMA_VERSION)
 
 Bounds = tuple[float, float, float, float]  # west, south, east, north
 
@@ -34,7 +34,7 @@ def read_extract_bounds(connection: sqlite3.Connection) -> Bounds | None:
     ).fetchone()
     if version == (1,):
         return None
-    if version != (SCHEMA_VERSION,):
+    if version is None or version[0] not in READABLE_SCHEMA_VERSIONS:
         raise ValueError("Unsupported or missing database schema version")
     row = connection.execute("""
         SELECT bounds_west, bounds_south, bounds_east, bounds_north

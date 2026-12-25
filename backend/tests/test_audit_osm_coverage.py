@@ -9,7 +9,15 @@ from scripts import audit_osm_coverage as audit
 
 
 def place(number, category="fuel", lon=72.88, lat=19.07, name=None):
-    tags = {"tourism": "viewpoint"} if category == "viewpoint" else {"amenity": category}
+    tags = {
+        "fuel": {"amenity": "fuel"},
+        "restaurant": {"amenity": "restaurant"},
+        "cafe": {"amenity": "cafe"},
+        "viewpoint": {"tourism": "viewpoint"},
+        "historical_attraction": {"tourism": "attraction", "historic": "castle"},
+        "natural_attraction": {"tourism": "attraction", "natural": "peak"},
+        "tourist_attraction": {"tourism": "attraction"},
+    }[category]
     if name is not None:
         tags["name"] = name
     return OSMPlace(f"node/{number}", "node", number, name, category, lat, lon, tags)
@@ -33,6 +41,7 @@ def test_invalid_section_inputs(progress, length):
 def test_category_counts_include_zeros():
     assert audit.category_counts([place(1), place(2, "cafe"), place(3, "cafe")]) == {
         "fuel": 1, "restaurant": 0, "cafe": 2, "viewpoint": 0,
+        "historical_attraction": 0, "natural_attraction": 0, "tourist_attraction": 0,
     }
 
 
@@ -68,7 +77,10 @@ def test_audit_filters_and_reports_sections_samples_and_names(tmp_path):
     result = audit.audit(audit.read_places(path), route)
     assert result["input_records"] == 7
     assert result["corridor_records"] == 6
-    assert result["corridor_by_category"] == {"fuel": 3, "restaurant": 1, "cafe": 1, "viewpoint": 1}
+    assert result["corridor_by_category"] == {
+        "fuel": 3, "restaurant": 1, "cafe": 1, "viewpoint": 1,
+        "historical_attraction": 0, "natural_attraction": 0, "tourist_attraction": 0,
+    }
     assert len(result["sections"]) == 10
     for category in audit.CATEGORIES:
         assert sum(s["by_category"][category] for s in result["sections"]) == result["corridor_by_category"][category]

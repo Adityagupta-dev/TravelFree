@@ -3,6 +3,14 @@ import type { FuelType } from './trip'
 export type { FuelType } from './trip'
 export type StopKind = 'required' | 'optional'
 export type PlacesDiscoveryStatus = 'available' | 'unavailable'
+export type PlaceCategory =
+  | 'fuel'
+  | 'restaurant'
+  | 'cafe'
+  | 'viewpoint'
+  | 'historical_attraction'
+  | 'natural_attraction'
+  | 'tourist_attraction'
 
 export interface VehicleInput {
   type?: string
@@ -29,13 +37,18 @@ export interface TripPlanRequest {
 export interface RouteResult {
   distance_km: number
   duration_minutes: number
-  geometry: Record<string, unknown>
+  geometry: GeoJSONLineString
+}
+
+export interface GeoJSONLineString {
+  type: 'LineString'
+  coordinates: [longitude: number, latitude: number][]
 }
 
 export interface PlaceResult {
   stop_id: string
   name: string | null
-  category: string
+  category: PlaceCategory
   latitude: number
   longitude: number
 }
@@ -59,11 +72,30 @@ export interface FuelAnalysis {
   warnings: string[]
 }
 
+export type ItineraryCategory = Exclude<PlaceCategory, 'fuel'>
+
+export interface ItineraryStop {
+  stop_id: string
+  name: string | null
+  category: ItineraryCategory
+  latitude: number
+  longitude: number
+  sequence: number
+  route_progress_km: number
+  detour_distance_km: number | null
+  detour_duration_seconds: number | null
+}
+
+export interface Itinerary {
+  summary: string
+  stops: ItineraryStop[]
+}
+
 export interface TripPlanResponse {
   places_discovery_status: PlacesDiscoveryStatus
   route: RouteResult
   fuel_analysis: FuelAnalysis
   places: PlaceResult[]
-  itinerary: Record<string, unknown>
+  itinerary: Itinerary
   warnings: string[]
 }

@@ -27,7 +27,10 @@ SCHEMA = (
         osm_type TEXT NOT NULL CHECK (osm_type IN ('node', 'way', 'relation')),
         osm_id INTEGER NOT NULL CHECK (osm_id > 0),
         name TEXT,
-        category TEXT NOT NULL CHECK (category IN ('fuel', 'restaurant', 'cafe', 'viewpoint')),
+        category TEXT NOT NULL CHECK (category IN (
+            'fuel', 'restaurant', 'cafe', 'viewpoint',
+            'historical_attraction', 'natural_attraction', 'tourist_attraction'
+        )),
         latitude REAL NOT NULL CHECK (latitude BETWEEN -90 AND 90),
         longitude REAL NOT NULL CHECK (longitude BETWEEN -180 AND 180),
         tags_json TEXT NOT NULL,

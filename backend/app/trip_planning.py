@@ -1,6 +1,6 @@
 """Orchestration for route discovery and deterministic fuel-stop planning."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from contextlib import contextmanager
 import logging
 import math
@@ -12,6 +12,12 @@ from app.fuel import (
     SequentialFuelPlan,
     calculate_fuel,
     plan_fuel_stops,
+)
+from app.itinerary import (
+    MAX_ITINERARY_SHORTLIST,
+    attach_table_detours,
+    build_itinerary_shortlist,
+    build_measured_itinerary,
 )
 from app.geo import (
     batch_route_progress_km,
@@ -33,7 +39,7 @@ from app.routing import (
     get_route_table,
     resolve_location,
 )
-from app.schemas import PlacesDiscoveryStatus, TripPlanRequest
+from app.schemas import ItineraryResult, PlacesDiscoveryStatus, TripPlanRequest
 
 
 MAX_FUEL_STATION_CANDIDATES = 10
@@ -68,6 +74,7 @@ class TripPlanningResult:
     warnings: tuple[str, ...]
     evaluated_station_ids: tuple[str, ...]
     places_discovery_status: PlacesDiscoveryStatus = "available"
+    itinerary: ItineraryResult = field(default_factory=ItineraryResult)
 
 
 def _coordinate_from_waypoint(route: dict, index: int) -> tuple[float, float] | None:
@@ -139,11 +146,14 @@ def select_places_for_response(
     geometry: dict,
     limit: int = 100,
 ) -> list[OSMPlace]:
-    """Choose distinct eligible places evenly across route progress when needed."""
+    """Select a fair category mix, sampling each category across route progress."""
     if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
         raise ValueError("limit must be a positive integer")
 
-    eligible_categories = {"fuel", "restaurant", "cafe", "viewpoint"}
+    eligible_categories = {
+        "fuel", "restaurant", "cafe", "viewpoint",
+        "historical_attraction", "natural_attraction", "tourist_attraction",
+    }
     distinct: list[OSMPlace] = []
     seen_ids: set[str] = set()
     for place in places:
@@ -157,12 +167,62 @@ def select_places_for_response(
 
     progress = batch_route_progress_km(geometry, distinct)
     positions = [(distance, place.stop_id, place) for distance, place in zip(progress, distinct)]
+    categories = sorted(eligible_categories.intersection(
+        place.category for _, _, place in positions
+    ))
+    by_category: dict[str, list[tuple[float, str, OSMPlace]]] = {
+        category: [] for category in categories
+    }
+    for item in positions:
+        by_category[item[2].category].append(item)
+
     with measure_stage("response_selection_sort"):
-        ordered = sorted(positions, key=lambda item: (item[0], item[1]))
-    if limit == 1:
-        return [ordered[0][2]]
-    indices = [round(index * (len(ordered) - 1) / (limit - 1)) for index in range(limit)]
-    return [ordered[index][2] for index in indices]
+        for category in categories:
+            by_category[category].sort(key=lambda item: (item[0], item[1]))
+
+    # Progressive round-robin allocation gives each available category an
+    # equal share. Retain every fuel record when that still leaves room for
+    # one representative from every other available category. Exhausted
+    # categories leave the next slots to the others.
+    allocations = {category: 0 for category in categories}
+    selected_count = 0
+    if "fuel" in by_category:
+        other_categories = [category for category in categories if category != "fuel"]
+        fuel_count = len(by_category["fuel"])
+        if fuel_count + len(other_categories) <= limit:
+            allocations["fuel"] = fuel_count
+            selected_count = fuel_count
+            for category in other_categories:
+                allocations[category] = 1
+            selected_count += len(other_categories)
+
+    while selected_count < limit:
+        allocated_in_round = False
+        for category in categories:
+            if selected_count >= limit:
+                break
+            if allocations[category] < len(by_category[category]):
+                allocations[category] += 1
+                selected_count += 1
+                allocated_in_round = True
+        if not allocated_in_round:
+            break
+
+    selected: list[tuple[float, str, OSMPlace]] = []
+    for category in categories:
+        ordered = by_category[category]
+        allocation = allocations[category]
+        if allocation == len(ordered):
+            selected.extend(ordered)
+        elif allocation == 1:
+            selected.append(ordered[0])
+        elif allocation > 1:
+            indices = [round(index * (len(ordered) - 1) / (allocation - 1))
+                       for index in range(allocation)]
+            selected.extend(ordered[index] for index in indices)
+
+    selected.sort(key=lambda item: (item[0], item[1]))
+    return [place for _, _, place in selected]
 
 
 async def plan_trip(request: TripPlanRequest) -> TripPlanningResult:
@@ -246,6 +306,62 @@ async def _run_trip_planning(
     ):
         corridor = create_route_corridor(projected_route)
     corridor_places = filter_places_near_route(places, corridor)
+    itinerary_candidates = build_itinerary_shortlist(
+        corridor_places, geometry, limit=MAX_ITINERARY_SHORTLIST
+    )
+    itinerary_warnings: list[str] = []
+    itinerary = ItineraryResult(
+        summary="No non-fuel itinerary stops were selected from available corridor places."
+    )
+    if itinerary_candidates:
+        itinerary_coordinates = [origin]
+        itinerary_coordinates.extend(
+            (candidate.place.longitude, candidate.place.latitude)
+            for candidate in itinerary_candidates
+        )
+        itinerary_coordinates.append(destination)
+        itinerary_count = len(itinerary_candidates)
+        itinerary_sources = list(range(itinerary_count + 1))
+        itinerary_destinations = list(range(1, itinerary_count + 2))
+        try:
+            request_counts["route_table"] += 1
+            with measure_stage("osrm_table_request"), _timed_stage(
+                "itinerary_detour_table_request",
+                selected_candidates=itinerary_count,
+                osrm_requests=1,
+            ):
+                itinerary_table = await get_route_table(
+                    itinerary_coordinates,
+                    itinerary_sources,
+                    itinerary_destinations,
+                )
+            measured_itinerary_candidates, table_warnings = attach_table_detours(
+                itinerary_candidates,
+                itinerary_table,
+                route["distance_km"],
+                route["duration_seconds"],
+            )
+            itinerary_warnings.extend(table_warnings)
+            itinerary, over_limit_count = build_measured_itinerary(
+                measured_itinerary_candidates,
+                request.preferences.max_detour_minutes,
+            )
+            if over_limit_count:
+                itinerary_warnings.append(
+                    f"{over_limit_count} itinerary candidate(s) exceeded the "
+                    f"{request.preferences.max_detour_minutes:g}-minute individual detour limit."
+                )
+        except RoutingError as exc:
+            logger.warning("Itinerary detour validation unavailable: %s", exc)
+            itinerary = ItineraryResult(
+                summary=(
+                    "No itinerary stops were detour-validated because the OSRM Table "
+                    "request was unavailable."
+                )
+            )
+            itinerary_warnings.append(
+                f"Itinerary detours could not be validated with OSRM Table: {exc}"
+            )
     with measure_stage("fuel_candidate_preparation"):
         selected = _select_distributed_stations(corridor_places, projected_route)
 
@@ -392,7 +508,10 @@ async def _run_trip_planning(
         places=tuple(places),
         fuel_calculation=fuel_calculation,
         fuel_plan=fuel_plan,
-        warnings=tuple(discovery_warnings + candidate_warnings + pair_warnings),
+        warnings=tuple(
+            discovery_warnings + itinerary_warnings + candidate_warnings + pair_warnings
+        ),
         evaluated_station_ids=tuple(item[0].stop_id for item in measured),
         places_discovery_status=discovery_status,
+        itinerary=itinerary,
     )

@@ -17,7 +17,10 @@ from app.geo import (
 )
 from app.places import OSMPlace, parse_osm_element, route_bbox
 
-CATEGORIES = ("fuel", "restaurant", "cafe", "viewpoint")
+CATEGORIES = (
+    "fuel", "restaurant", "cafe", "viewpoint", "historical_attraction",
+    "natural_attraction", "tourist_attraction",
+)
 SECTION_COUNT = 10
 WARNING = (
     "Mapped records do not establish real-world completeness or current operating "

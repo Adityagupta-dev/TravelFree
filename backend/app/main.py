@@ -41,7 +41,9 @@ _configure_app_logging()
 app = FastAPI(title="TravelFree API", version="0.1.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=[
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",],
     allow_methods=["GET", "POST"],
     allow_headers=["Content-Type"],
     allow_credentials=False,
@@ -147,5 +149,6 @@ def _build_trip_response(result) -> TripPlanResponse:
                 warnings=fuel_warnings,
             ),
             places=response_places,
+            itinerary=result.itinerary,
             warnings=warnings,
         )

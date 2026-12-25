@@ -262,13 +262,14 @@ def make_candidate(
     )
 
 
-def test_planner_recommends_earliest_reachable_required_station():
+def test_required_stop_prefers_lower_detour_over_first_feasible_station():
     later = make_candidate(
-        "node/202", progress=80, origin_distance=60, destination_distance=40
+        "node/202", progress=80, origin_distance=20, destination_distance=80,
+        detour_distance=2.5, detour_seconds=300,
     )
-    earliest = make_candidate(
-        "node/201", progress=30, origin_distance=30, destination_distance=70,
-        detour_distance=-0.61,
+    first = make_candidate(
+        "node/201", progress=30, origin_distance=10, destination_distance=90,
+        detour_distance=8.6, detour_seconds=180,
     )
 
     plan = plan_fuel_stops(
@@ -276,17 +277,73 @@ def test_planner_recommends_earliest_reachable_required_station():
         tank_capacity_l=40,
         mileage_kmpl=10,
         reserve_fraction=0.15,
-        station_candidates=[later, earliest],
+        station_candidates=[first, later],
         destination_route_distance_km=100,
     )
 
-    assert [stop.station.stop_id for stop in plan.recommendations] == ["node/201"]
+    assert [stop.station.stop_id for stop in plan.recommendations] == ["node/202"]
     assert plan.recommendations[0].stop_kind == "required"
-    assert plan.recommendations[0].fuel_on_arrival_l == pytest.approx(7)
-    assert plan.recommendations[0].detour_distance_km == -0.61
+    assert plan.recommendations[0].fuel_on_arrival_l == pytest.approx(8)
+    assert plan.recommendations[0].detour_distance_km == 2.5
     assert "Required refuel" in plan.recommendations[0].reason
     assert "refill to tank capacity" in plan.recommendations[0].refill_assumption
     assert plan.warnings == ()
+
+
+def test_required_stop_ties_use_detour_duration_then_stable_stop_id():
+    candidates = [
+        make_candidate(
+            "node/999", progress=10, origin_distance=10, destination_distance=90,
+            detour_distance=4, detour_seconds=300,
+        ),
+        make_candidate(
+            "node/200", progress=20, origin_distance=20, destination_distance=80,
+            detour_distance=4, detour_seconds=120,
+        ),
+        make_candidate(
+            "node/100", progress=30, origin_distance=30, destination_distance=70,
+            detour_distance=4, detour_seconds=120,
+        ),
+    ]
+
+    results = [
+        plan_fuel_stops(
+            current_fuel_l=10,
+            tank_capacity_l=40,
+            mileage_kmpl=10,
+            reserve_fraction=0.15,
+            station_candidates=ordering,
+            destination_route_distance_km=100,
+        )
+        for ordering in (candidates, list(reversed(candidates)))
+    ]
+
+    assert [[stop.station.stop_id for stop in plan.recommendations] for plan in results] == [
+        ["node/100"], ["node/100"]
+    ]
+
+
+def test_required_stop_skips_candidate_that_would_violate_reserve_on_arrival():
+    unreachable = make_candidate(
+        "node/230", progress=10, origin_distance=50, destination_distance=50,
+        detour_distance=0.1,
+    )
+    reachable = make_candidate(
+        "node/231", progress=20, origin_distance=20, destination_distance=80,
+        detour_distance=3,
+    )
+
+    plan = plan_fuel_stops(
+        current_fuel_l=10,
+        tank_capacity_l=40,
+        mileage_kmpl=10,
+        reserve_fraction=0.15,
+        station_candidates=[unreachable, reachable],
+        destination_route_distance_km=100,
+    )
+
+    assert [stop.station.stop_id for stop in plan.recommendations] == ["node/231"]
+    assert plan.recommendations[0].fuel_on_arrival_l == pytest.approx(8)
 
 
 def test_planner_does_not_recommend_unnecessary_required_stops():
@@ -451,7 +508,7 @@ def test_planner_warns_when_next_station_leg_distance_is_missing():
         "node/208", progress=30, origin_distance=30, destination_distance=200
     )
     second = make_candidate(
-        "node/209", progress=120, origin_distance=10, destination_distance=50
+        "node/209", progress=120, origin_distance=50, destination_distance=50
     )
 
     plan = plan_fuel_stops(

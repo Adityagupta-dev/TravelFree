@@ -38,6 +38,56 @@ class OSMPlace:
     tags: dict[str, str]
 
 
+_HISTORIC_ATTRACTION_FEATURES = {
+    "archaeological_site", "battlefield", "castle", "city_gate", "fort",
+    "manor", "memorial", "monument", "ruins", "tomb", "wayside_shrine",
+}
+_NATURAL_ATTRACTION_FEATURES = {
+    "beach", "cave_entrance", "cliff", "glacier", "peak", "spring", "volcano",
+}
+
+
+def classify_osm_category(tags: dict[str, str]) -> str | None:
+    """Return one supported category, using explicit attraction evidence.
+
+    Specific existing amenity categories take precedence, followed by an
+    explicit viewpoint, then feature-specific attractions, and finally a
+    generic tourist attraction. Historic/natural features without visitor
+    interest are deliberately not included.
+    """
+    amenity_categories = {
+        "fuel": "fuel",
+        "restaurant": "restaurant",
+        "cafe": "cafe",
+    }
+    category = amenity_categories.get(tags.get("amenity"))
+    if category is not None:
+        return category
+
+    tourism = tags.get("tourism")
+    if tourism == "viewpoint":
+        return "viewpoint"
+
+    # tourism=attraction is explicit visitor-interest evidence. tourism=museum
+    # is also an explicit visitor destination, but only historic-feature
+    # combinations are assigned to the historical category.
+    has_visitor_interest = tourism == "attraction"
+    historic_feature = tags.get("historic") in _HISTORIC_ATTRACTION_FEATURES
+    if historic_feature and (has_visitor_interest or tourism == "museum"):
+        return "historical_attraction"
+
+    natural_feature = (
+        tags.get("natural") in _NATURAL_ATTRACTION_FEATURES
+        or tags.get("waterway") == "waterfall"
+    )
+    if has_visitor_interest and natural_feature:
+        return "natural_attraction"
+
+    if has_visitor_interest:
+        return "tourist_attraction"
+    return None
+
+
 def _overpass_timeout_error(exc: httpx.TimeoutException, started: float) -> OverpassUnavailableError:
     """Log timeout diagnostics without URLs, credentials or contact details."""
     message = str(exc).replace("\r", " ").replace("\n", " ")
@@ -176,14 +226,7 @@ def parse_osm_element(element: dict) -> OSMPlace | None:
     if any(not isinstance(key, str) or not isinstance(value, str) for key, value in tags.items()):
         return None
 
-    category_by_amenity = {
-        "fuel": "fuel",
-        "restaurant": "restaurant",
-        "cafe": "cafe",
-    }
-    category = category_by_amenity.get(tags.get("amenity"))
-    if category is None and tags.get("tourism") == "viewpoint":
-        category = "viewpoint"
+    category = classify_osm_category(tags)
     if category is None:
         return None
 
@@ -377,6 +420,8 @@ def build_overpass_query(
         f'  nwr["amenity"="fuel"]({bounds});\n'
         f'  nwr["amenity"~"^(restaurant|cafe)$"]({bounds});\n'
         f'  nwr["tourism"="viewpoint"]({bounds});\n'
+        f'  nwr["tourism"="attraction"]({bounds});\n'
+        f'  nwr["tourism"="museum"]["historic"]({bounds});\n'
         ");\n"
         "out center tags;"
     )

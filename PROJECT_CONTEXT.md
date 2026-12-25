@@ -5,7 +5,7 @@
 ## 1. What we are building
 
 **Project name:** TravelFree
-**Product description:** An AI-assisted road-trip co-pilot for India.
+**Product description:** An Indian road-trip co-pilot. The current trip, fuel and itinerary decisions are deterministic; LLM orchestration is planned future work and is not implemented.
 
 TravelFree helps a driver plan a road trip using their actual vehicle
 and fuel details. The user provides an origin, destination, vehicle
@@ -67,9 +67,10 @@ project while continuing job applications and interview preparation.
    - Rank candidates using deterministic criteria.
    - Show detour estimates.
 4. **Grounded itinerary**
-   - A thin LLM layer is included in V1 because this is an AI
-     engineering portfolio project.
-   - It may rank and explain stops using supplied, verified data.
+   - The current itinerary is selected by deterministic backend logic.
+     A thin LLM layer is planned future work, not part of the current V1.
+   - If added later, it may rank and explain stops using supplied,
+     verified data.
    - It must not invent places, distances, fuel quantities, route
      details, or other factual trip data.
    - Include rest-break suggestions (roughly every three hours) and
@@ -123,12 +124,11 @@ These may be considered after the MVP.
                                                   projection and detour
                                                   calculations
 
-  AI orchestration        LangGraph               Keep graph simple and
-                                                  explicit
+  AI orchestration        LangGraph (planned)     Not part of the current
+                                                  implementation
 
-  LLM                     A low-cost/free-tier    Key must stay in
-                          provider selected       environment variables
-                          during implementation
+  LLM                     Provider to be selected Future work; no LLM
+                                                  provider is configured
 
   Validation              Pydantic                Validate requests and
                                                   structured model output
@@ -152,10 +152,10 @@ in the UI/README and follow each service's current usage policy.
 
 The route provider supplies route geometry, distance and duration.
 Python services calculate fuel range, fuel consumption, station
-reachability, route progress and detours. The LLM does not perform
-authoritative arithmetic.
+reachability, route progress and detours. If an LLM is added later, it
+must not perform authoritative arithmetic.
 
-High-level flow:
+Proposed future flow (LangGraph/LLM nodes below are not implemented):
 
 ```text
 React frontend
@@ -190,7 +190,7 @@ Output validation and grounding checks
 React map + trip summary + itinerary
 ```
 
-The graph should orchestrate existing services rather than duplicate
+If implemented, the graph should orchestrate existing services rather than duplicate
 their logic. Avoid creating agents for the sake of calling the project
 "agentic". A simple, understandable LangGraph flow is enough.
 
@@ -459,7 +459,7 @@ Evaluation is part of V1, not an afterthought.
 - No mapped station in range results in a warning, not a fabricated
   recommendation.
 
-### LLM grounding and output
+### Planned LLM grounding and output (not implemented)
 
 - Every generated stop ID exists in the supplied candidate list.
 - Displayed names and numeric values are populated from backend data,
@@ -499,7 +499,7 @@ instructions. - OpenStreetMap attribution. - Known limitations: patchy
 OSM coverage, no live traffic, no live fuel prices, estimated mileage
 and non-guaranteed public API availability.
 
-The core interview story:
+Proposed future interview story (use only after the LLM workflow is implemented):
 
 > "The LLM never owns fuel arithmetic or factual route data.
 > Deterministic services calculate range, reachability and detours. The

@@ -8,6 +8,7 @@ import argparse
 from collections import Counter
 from dataclasses import asdict, dataclass
 import json
+import logging
 import math
 from pathlib import Path
 from time import perf_counter
@@ -22,13 +23,28 @@ from app.geo import (
     geojson_to_linestring,
     project_geometry,
 )
-from app.places import OSMPlace, parse_osm_element, route_bbox
+from app.places import OSMPlace, classify_osm_category, parse_osm_element, route_bbox
 
 Bounds = tuple[float, float, float, float]  # west, south, east, north
 Key = tuple[str, int]
 KINDS = {"n": "node", "w": "way", "r": "relation"}
-CATEGORIES = ("fuel", "restaurant", "cafe", "viewpoint")
+CATEGORIES = (
+    "fuel", "restaurant", "cafe", "viewpoint", "historical_attraction",
+    "natural_attraction", "tourist_attraction",
+)
 MAX_REFERENCE_PASSES = 8
+PROGRESS_INTERVAL = 1_000_000
+logger = logging.getLogger(__name__)
+
+
+def _log_stage(stage: str, started: float, **counts) -> None:
+    details = " ".join(f"{key}={value}" for key, value in counts.items())
+    logger.info(
+        "ingest stage=%s duration_seconds=%.3f%s",
+        stage,
+        perf_counter() - started,
+        f" {details}" if details else "",
+    )
 
 
 @dataclass
@@ -43,7 +59,7 @@ class Feature:
 
 
 def is_target(tags: dict[str, str]) -> bool:
-    return tags.get("amenity") in {"fuel", "restaurant", "cafe"} or tags.get("tourism") == "viewpoint"
+    return classify_osm_category(tags) is not None
 
 
 def merge_bounds(bounds: list[Bounds | None]) -> Bounds | None:
@@ -126,24 +142,44 @@ def read_pbf(path: Path):
 
     features: list[Feature] = []
 
+    objects_by_kind: Counter[str] = Counter()
+    targets_by_kind: Counter[str] = Counter()
+    processed_objects = [0]
+
+    def handle_target(kind: str, obj) -> dict[str, str] | None:
+        processed_objects[0] += 1
+        objects_by_kind[kind] += 1
+        if processed_objects[0] % PROGRESS_INTERVAL == 0:
+            logger.info(
+                "ingest scan_progress stage=target_scan objects=%d nodes=%d ways=%d relations=%d",
+                processed_objects[0], objects_by_kind["node"],
+                objects_by_kind["way"], objects_by_kind["relation"],
+            )
+        tags = {tag.k: tag.v for tag in obj.tags}
+        if is_target(tags):
+            targets_by_kind[kind] += 1
+            return tags
+        return None
+
     class TargetReader(osmium.SimpleHandler):
         def node(self, obj):
-            tags = {tag.k: tag.v for tag in obj.tags}
-            if is_target(tags):
+            tags = handle_target("node", obj)
+            if tags is not None:
                 features.append(Feature("node", obj.id, tags, location_bounds(obj.location)))
 
         def way(self, obj):
-            tags = {tag.k: tag.v for tag in obj.tags}
-            if is_target(tags):
+            tags = handle_target("way", obj)
+            if tags is not None:
                 bounds = merge_bounds([location_bounds(node.location) for node in obj.nodes])
                 features.append(Feature("way", obj.id, tags, bounds))
 
         def relation(self, obj):
-            tags = {tag.k: tag.v for tag in obj.tags}
-            if is_target(tags):
+            tags = handle_target("relation", obj)
+            if tags is not None:
                 members = tuple((KINDS.get(m.type, "unknown"), m.ref) for m in obj.members)
                 features.append(Feature("relation", obj.id, tags, members=members))
 
+    stage_started = perf_counter()
     reader = osmium.io.Reader(str(path))
     try:
         header_box = reader.header().box()
@@ -154,31 +190,52 @@ def read_pbf(path: Path):
             ])
     finally:
         reader.close()
+    _log_stage("read_pbf_header", stage_started)
 
+    stage_started = perf_counter()
+    logger.info("ingest stage_start=target_scan_with_way_location_index")
     apply_with_locations(osmium, path, TargetReader())
+    _log_stage(
+        "target_scan_complete",
+        stage_started,
+        objects=processed_objects[0],
+        nodes=objects_by_kind["node"],
+        ways=objects_by_kind["way"],
+        relations=objects_by_kind["relation"],
+        targets=sum(targets_by_kind.values()),
+        target_nodes=targets_by_kind["node"],
+        target_ways=targets_by_kind["way"],
+        target_relations=targets_by_kind["relation"],
+    )
     needed = {member for feature in features if feature.kind == "relation" for member in feature.members}
     bounds_by_member: dict[Key, Bounds | None] = {}
     relation_members: dict[Key, tuple[Key, ...]] = {}
 
-    for _ in range(MAX_REFERENCE_PASSES):
+    for pass_number in range(1, MAX_REFERENCE_PASSES + 1):
         if not needed:
             break
+        stage_started = perf_counter()
+        needed_before = len(needed)
         found: set[Key] = set()
+        pass_objects: Counter[str] = Counter()
 
         class MemberReader(osmium.SimpleHandler):
             def node(self, obj):
+                pass_objects["node"] += 1
                 key = ("node", obj.id)
                 if key in needed:
                     found.add(key)
                     bounds_by_member[key] = location_bounds(obj.location)
 
             def way(self, obj):
+                pass_objects["way"] += 1
                 key = ("way", obj.id)
                 if key in needed:
                     found.add(key)
                     bounds_by_member[key] = merge_bounds([location_bounds(n.location) for n in obj.nodes])
 
             def relation(self, obj):
+                pass_objects["relation"] += 1
                 key = ("relation", obj.id)
                 if key in needed:
                     found.add(key)
@@ -186,10 +243,28 @@ def read_pbf(path: Path):
                         (KINDS.get(m.type, "unknown"), m.ref) for m in obj.members
                     )
 
+        logger.info(
+            "ingest stage_start=relation_member_scan pass=%d needed=%d",
+            pass_number, needed_before,
+        )
         apply_with_locations(osmium, path, MemberReader())
         discovered = {child for key in found for child in relation_members.get(key, ())}
         needed = discovered - set(bounds_by_member) - set(relation_members) - found
+        _log_stage(
+            "relation_member_scan_complete",
+            stage_started,
+            pass_number=pass_number,
+            objects=sum(pass_objects.values()),
+            nodes=pass_objects["node"],
+            ways=pass_objects["way"],
+            relations=pass_objects["relation"],
+            needed_before=needed_before,
+            found=len(found),
+            discovered=len(discovered),
+            needed_after=len(needed),
+        )
 
+    stage_started = perf_counter()
     def resolve(key: Key, visiting: set[Key], depth: int = 0) -> Bounds | None:
         if key in bounds_by_member:
             return bounds_by_member[key]
@@ -208,8 +283,26 @@ def read_pbf(path: Path):
         if feature.kind == "relation":
             for member in feature.members:
                 resolve(member, set())
+    _log_stage(
+        "resolve_relation_bounds",
+        stage_started,
+        target_relations=sum(feature.kind == "relation" for feature in features),
+        resolved_members=len(bounds_by_member),
+        unresolved_members=sum(bounds is None for bounds in bounds_by_member.values()),
+    )
 
-    return normalize_features(features, bounds_by_member), declared_bounds
+    stage_started = perf_counter()
+    normalized = normalize_features(features, bounds_by_member)
+    places, duplicates, invalid = normalized
+    _log_stage(
+        "normalize_features",
+        stage_started,
+        target_features=len(features),
+        places=len(places),
+        duplicates=duplicates,
+        invalid=invalid,
+    )
+    return normalized, declared_bounds
 
 
 def read_geojson(path: Path):
@@ -258,16 +351,30 @@ def ingest(pbf: Path, route_file: Path, output: Path, boundary_file: Path | None
     started = perf_counter()
     if output.resolve() in {p.resolve() for p in (pbf, route_file, boundary_file) if p is not None}:
         raise ValueError("Output must differ from input files")
+    stage_started = perf_counter()
     corridor = route_corridor(read_geojson(route_file))
     boundary = read_geojson(boundary_file) if boundary_file else None
     boundary_bounds = extract_bounds_from_boundary(boundary) if boundary is not None else None
+    _log_stage("prepare_route_and_boundary", stage_started)
+    stage_started = perf_counter()
     (places, duplicates, invalid), declared_bounds = read_pbf(pbf)
+    _log_stage("read_and_normalize_pbf", stage_started,
+               targets=len(places) + duplicates + invalid,
+               places=len(places), duplicates=duplicates, invalid=invalid)
+    stage_started = perf_counter()
     coverage = coverage_result(corridor, declared_bounds, boundary)
+    _log_stage("check_extract_coverage", stage_started, status=coverage["status"])
+    stage_started = perf_counter()
     nearby_ids = {p.stop_id for p in filter_places_near_route(places, corridor)}
+    _log_stage("filter_places_to_route_corridor", stage_started,
+               input_places=len(places), retained=len(nearby_ids))
     # Exclusive creation prevents overwriting an existing dataset by accident.
+    stage_started = perf_counter()
     with output.open("x", encoding="utf-8", newline="\n") as stream:
         for place in places:
             stream.write(json.dumps(asdict(place), ensure_ascii=False, allow_nan=False) + "\n")
+    _log_stage("write_jsonl", stage_started,
+               records=len(places), output_bytes=output.stat().st_size)
     categories = Counter(p.category for p in places)
     types = Counter(p.osm_type for p in places)
     return {
@@ -293,6 +400,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True, help="New JSONL file (must not exist)")
     parser.add_argument("--extract-boundary", type=Path, help="Matching extract boundary as GeoJSON Polygon/MultiPolygon")
     args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     try:
         report = ingest(args.pbf, args.route_geometry, args.output, args.extract_boundary)
     except (OSError, ValueError, RuntimeError) as exc:

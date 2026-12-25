@@ -21,6 +21,14 @@ def _finite_numeric(value):
 FiniteNumber = Annotated[float, BeforeValidator(_finite_numeric)]
 NonNegativeNumber = Annotated[FiniteNumber, Field(ge=0)]
 PlacesDiscoveryStatus = Literal["available", "unavailable"]
+PlaceCategory = Literal[
+    "fuel", "restaurant", "cafe", "viewpoint",
+    "historical_attraction", "natural_attraction", "tourist_attraction",
+]
+ItineraryPlaceCategory = Literal[
+    "restaurant", "cafe", "viewpoint", "historical_attraction",
+    "natural_attraction", "tourist_attraction",
+]
 
 
 class VehicleInput(BaseModel):
@@ -67,7 +75,7 @@ class RouteResult(BaseModel):
 class PlaceResult(BaseModel):
     stop_id: str
     name: str | None = None
-    category: str
+    category: PlaceCategory
     latitude: Annotated[FiniteNumber, Field(ge=-90, le=90)]
     longitude: Annotated[FiniteNumber, Field(ge=-180, le=180)]
 
@@ -93,10 +101,28 @@ class FuelAnalysis(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
+class ItineraryStop(BaseModel):
+    stop_id: str
+    name: str | None = None
+    category: ItineraryPlaceCategory
+    latitude: Annotated[FiniteNumber, Field(ge=-90, le=90)]
+    longitude: Annotated[FiniteNumber, Field(ge=-180, le=180)]
+    sequence: int = Field(ge=1)
+    route_progress_km: NonNegativeNumber
+    detour_distance_km: FiniteNumber | None = None
+    # OSRM route variation can yield a signed difference, like distance.
+    detour_duration_seconds: FiniteNumber | None = None
+
+
+class ItineraryResult(BaseModel):
+    summary: str = ""
+    stops: list[ItineraryStop] = Field(default_factory=list)
+
+
 class TripPlanResponse(BaseModel):
     route: RouteResult
     fuel_analysis: FuelAnalysis
     places_discovery_status: PlacesDiscoveryStatus
     places: list[PlaceResult] = Field(default_factory=list)
-    itinerary: dict = Field(default_factory=lambda: {"summary": "", "stops": []})
+    itinerary: ItineraryResult = Field(default_factory=ItineraryResult)
     warnings: list[str] = Field(default_factory=list)

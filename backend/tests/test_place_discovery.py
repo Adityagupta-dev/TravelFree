@@ -13,7 +13,15 @@ ROUTE = {"type": "LineString", "coordinates": [[72.88, 19.07], [73.08, 19.27]]}
 
 
 def place(number, lon, lat, category="fuel", name=None):
-    tags = {"tourism": "viewpoint"} if category == "viewpoint" else {"amenity": category}
+    tags = {
+        "fuel": {"amenity": "fuel"},
+        "restaurant": {"amenity": "restaurant"},
+        "cafe": {"amenity": "cafe"},
+        "viewpoint": {"tourism": "viewpoint"},
+        "historical_attraction": {"tourism": "attraction", "historic": "castle"},
+        "natural_attraction": {"tourism": "attraction", "natural": "peak"},
+        "tourist_attraction": {"tourism": "attraction"},
+    }[category]
     if name:
         tags["name"] = name
     return OSMPlace(f"node/{number}", "node", number, name, category, lat, lon, tags)
@@ -46,6 +54,18 @@ async def test_local_discovery_preserves_records_and_filters_corridor(tmp_path, 
     monkeypatch.setenv(discovery.DATABASE_ENV, str(path))
     monkeypatch.setenv(discovery.FALLBACK_ENV, "true")
     assert await discovery.discover_places(ROUTE) == [inside, cafe]
+
+
+@pytest.mark.asyncio
+async def test_v3_local_discovery_reads_new_category_and_preserves_tags(tmp_path, monkeypatch):
+    feature = place(8, 72.98, 19.17, "historical_attraction", "Old fort")
+    path = database(tmp_path, [feature])
+    monkeypatch.setenv(discovery.DATABASE_ENV, str(path))
+
+    discovered = await discovery.discover_places(ROUTE)
+
+    assert discovered == [feature]
+    assert discovered[0].tags == {"tourism": "attraction", "historic": "castle", "name": "Old fort"}
 
 
 @pytest.mark.asyncio
@@ -89,6 +109,27 @@ async def test_invalid_local_record_triggers_enabled_fallback(tmp_path, monkeypa
 
     monkeypatch.setattr(discovery.overpass, "discover_places", fallback)
     assert await discovery.discover_places(ROUTE) == []
+
+
+@pytest.mark.asyncio
+async def test_category_inconsistent_local_record_triggers_enabled_fallback(tmp_path, monkeypatch):
+    feature = place(9, 72.98, 19.17, "historical_attraction")
+    path = database(tmp_path, [feature])
+    with closing(sqlite3.connect(path)) as connection:
+        connection.execute("UPDATE places SET category = 'cafe' WHERE stop_id = ?", (feature.stop_id,))
+        connection.commit()
+    monkeypatch.setenv(discovery.DATABASE_ENV, str(path))
+    monkeypatch.setenv(discovery.FALLBACK_ENV, "true")
+    calls = []
+
+    async def fallback(geometry):
+        calls.append(geometry)
+        return []
+
+    monkeypatch.setattr(discovery.overpass, "discover_places", fallback)
+
+    assert await discovery.discover_places(ROUTE) == []
+    assert calls == [ROUTE]
 
 
 @pytest.mark.asyncio

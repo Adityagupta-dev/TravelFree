@@ -1,6 +1,7 @@
 """Local tests for the standalone ingestion experiment; no PBF download needed."""
 
 import json
+import logging
 from types import SimpleNamespace
 import sys
 
@@ -18,6 +19,9 @@ ROUTE = {"type": "LineString", "coordinates": [[72.88, 19.07], [72.90, 19.08]]}
     ("way", {"amenity": "restaurant", "name": "Cafe Road"}, "restaurant"),
     ("relation", {"amenity": "cafe"}, "cafe"),
     ("node", {"tourism": "viewpoint"}, "viewpoint"),
+    ("node", {"tourism": "attraction", "historic": "castle"}, "historical_attraction"),
+    ("way", {"tourism": "attraction", "natural": "peak"}, "natural_attraction"),
+    ("relation", {"tourism": "attraction", "name": "Visitor site"}, "tourist_attraction"),
 ])
 def test_normalization_preserves_identity_category_and_tags(kind, tags, category):
     bounds = (72.8, 19.0, 72.9, 19.2)
@@ -62,6 +66,11 @@ def test_invalid_locations_and_unsupported_tags():
     assert ingest.location_bounds(SimpleNamespace(valid=lambda: True, lon=72, lat=91)) is None
     assert not ingest.is_target({"amenity": "school"})
     assert ingest.is_target({"tourism": "viewpoint"})
+    assert ingest.is_target({"tourism": "attraction", "historic": "castle"})
+    assert ingest.is_target({"tourism": "attraction", "natural": "peak"})
+    assert ingest.is_target({"tourism": "attraction"})
+    assert not ingest.is_target({"historic": "castle"})
+    assert not ingest.is_target({"natural": "peak"})
 
 
 def test_coverage_uses_boundary_not_just_header_rectangle():
@@ -75,7 +84,7 @@ def test_coverage_uses_boundary_not_just_header_rectangle():
         ingest.coverage_result(corridor, bounds, ROUTE)
 
 
-def test_ingest_writes_jsonl_and_reports_corridor(tmp_path, monkeypatch):
+def test_ingest_writes_jsonl_reports_corridor_and_logs_stages(tmp_path, monkeypatch, caplog):
     route = tmp_path / "route.json"
     route.write_text(json.dumps({"geometry": ROUTE}), encoding="utf-8")
     output = tmp_path / "places.jsonl"
@@ -85,24 +94,30 @@ def test_ingest_writes_jsonl_and_reports_corridor(tmp_path, monkeypatch):
         ingest.Feature("node", 3, {"amenity": "fuel"}),
     ]
     monkeypatch.setattr(ingest, "read_pbf", lambda _: (ingest.normalize_features(features, {}), (72, 18, 74, 20)))
-    report = ingest.ingest(tmp_path / "example.pbf", route, output)
+    with caplog.at_level(logging.INFO, logger=ingest.__name__):
+        report = ingest.ingest(tmp_path / "example.pbf", route, output)
     records = [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
     assert [r["stop_id"] for r in records] == ["node/1", "way/2"]
     assert records[0]["name"] is None
     assert report["total_records"] == 2
-    assert report["by_category"] == {"fuel": 1, "restaurant": 0, "cafe": 1, "viewpoint": 0}
+    assert report["by_category"] == {
+        "fuel": 1, "restaurant": 0, "cafe": 1, "viewpoint": 0,
+        "historical_attraction": 0, "natural_attraction": 0, "tourist_attraction": 0,
+    }
     assert report["by_osm_type"] == {"node": 1, "way": 1, "relation": 0}
     assert report["missing_names"] == 2
     assert report["invalid_or_missing_coordinates_or_geometry"] == 1
     assert report["within_route_corridor"] == 1
     assert report["output_bytes"] == output.stat().st_size
+    assert "stage=prepare_route_and_boundary duration_seconds=" in caplog.text
+    assert "stage=write_jsonl duration_seconds=" in caplog.text
     with pytest.raises(FileExistsError):
         ingest.ingest(tmp_path / "example.pbf", route, output)
     with pytest.raises(ValueError, match="differ"):
         ingest.ingest(tmp_path / "example.pbf", route, route)
 
 
-def test_reader_resolves_relation_members_with_mock_osmium(tmp_path, monkeypatch):
+def test_reader_resolves_relation_members_with_mock_osmium(tmp_path, monkeypatch, caplog):
     def loc(lon, lat):
         return SimpleNamespace(valid=lambda: True, lon=lon, lat=lat)
 
@@ -156,12 +171,17 @@ def test_reader_resolves_relation_members_with_mock_osmium(tmp_path, monkeypatch
         SimpleHandler=Handler, io=SimpleNamespace(Reader=Reader),
         index=SimpleNamespace(create_map=lambda kind: {}), NodeLocationsForWays=Locations, apply=apply,
     ))
-    (places, duplicates, invalid), bounds = ingest.read_pbf(tmp_path / "local.pbf")
+    with caplog.at_level(logging.INFO, logger=ingest.__name__):
+        (places, duplicates, invalid), bounds = ingest.read_pbf(tmp_path / "local.pbf")
     assert bounds == (70, 18, 75, 22)
     assert [p.stop_id for p in places] == ["node/1", "way/3", "relation/4", "relation/6"]
     assert (places[2].longitude, places[2].latitude) == (73, 20)
     assert (places[3].longitude, places[3].latitude) == (74, 21)
     assert (duplicates, invalid) == (0, 2)
+    assert "stage=target_scan_complete duration_seconds=" in caplog.text
+    assert "target_relations=4" in caplog.text
+    assert "stage=relation_member_scan_complete" in caplog.text
+    assert "stage=normalize_features duration_seconds=" in caplog.text
 
 
 def test_read_pbf_with_real_osmium(tmp_path):

@@ -53,6 +53,20 @@ def station(osm_id: int, fraction: float, *, offset: float = 0.0) -> OSMPlace:
     )
 
 
+def categorized_place(osm_id: int, fraction: float, category: str) -> OSMPlace:
+    place = station(osm_id, fraction)
+    return OSMPlace(
+        stop_id=place.stop_id,
+        osm_type=place.osm_type,
+        osm_id=place.osm_id,
+        name=f"{category} {osm_id}",
+        category=category,
+        latitude=place.latitude,
+        longitude=place.longitude,
+        tags={"category": category},
+    )
+
+
 def table_for_request(coordinates, sources, destinations, *, null_stations=(), null_pairs=()):
     station_count = len(coordinates) - 2
     distances = [[None for _ in destinations] for _ in sources]
@@ -135,6 +149,124 @@ def test_response_selection_matches_scalar_order_and_ties():
     assert trip_planning.select_places_for_response(places, GEOMETRY, limit=1) == ordered[:1]
 
 
+def test_response_selection_preserves_all_24_viewpoints_when_capacity_allows():
+    places = [categorized_place(index + 1, index / 119, "restaurant") for index in range(100)]
+    places.extend(categorized_place(1000 + index, index / 23, "viewpoint") for index in range(24))
+
+    selected = trip_planning.select_places_for_response(places, GEOMETRY, limit=100)
+
+    assert len(selected) == 100
+    assert sum(place.category == "viewpoint" for place in selected) == 24
+
+
+def test_response_selection_represents_every_available_category():
+    categories = (
+        "fuel", "restaurant", "cafe", "viewpoint",
+        "historical_attraction", "natural_attraction", "tourist_attraction",
+    )
+    places = [categorized_place(category_index * 20 + index, index / 19, category)
+              for category_index, category in enumerate(categories)
+              for index in range(20)]
+
+    selected = trip_planning.select_places_for_response(places, GEOMETRY, limit=14)
+
+    assert len(selected) == 14
+    assert {place.category for place in selected} == set(categories)
+    assert {category: sum(place.category == category for place in selected)
+            for category in categories} == {category: 2 for category in categories}
+
+
+def test_response_selection_keeps_all_fuel_when_other_categories_still_fit():
+    places = [categorized_place(index + 1, index / 19, "fuel") for index in range(20)]
+    places.extend(categorized_place(100 + index, index / 99, "restaurant") for index in range(100))
+    places.extend(categorized_place(300 + index, index / 99, "cafe") for index in range(100))
+    places.extend(categorized_place(500 + index, index / 99, "viewpoint") for index in range(100))
+
+    selected = trip_planning.select_places_for_response(places, GEOMETRY, limit=100)
+
+    assert len(selected) == 100
+    assert sum(place.category == "fuel" for place in selected) == 20
+    assert {place.category for place in selected} == {"fuel", "restaurant", "cafe", "viewpoint"}
+
+
+def test_response_selection_redistributes_capacity_from_small_categories():
+    places = [categorized_place(index + 1, index / 1, "cafe") for index in range(2)]
+    places.extend(categorized_place(100 + index, index / 49, "restaurant") for index in range(50))
+    places.extend(categorized_place(200 + index, index / 49, "viewpoint") for index in range(50))
+
+    selected = trip_planning.select_places_for_response(places, GEOMETRY, limit=12)
+    counts = {category: sum(place.category == category for place in selected)
+              for category in ("cafe", "restaurant", "viewpoint")}
+
+    assert counts == {"cafe": 2, "restaurant": 5, "viewpoint": 5}
+
+
+def test_response_selection_skips_empty_categories_and_redistributes_exhausted_slots():
+    categories = {
+        "fuel": 1,
+        "restaurant": 30,
+        "viewpoint": 2,
+        "historical_attraction": 30,
+        "natural_attraction": 1,
+        "tourist_attraction": 30,
+    }
+    places = [categorized_place(category_index * 100 + index + 1,
+                                index / max(1, count - 1), category)
+              for category_index, (category, count) in enumerate(categories.items())
+              for index in range(count)]
+
+    selected = trip_planning.select_places_for_response(places, GEOMETRY, limit=20)
+    selected_counts = {category: sum(place.category == category for place in selected)
+                       for category in categories}
+
+    assert len(selected) == 20
+    assert selected_counts["fuel"] == 1
+    assert selected_counts["viewpoint"] == 2
+    assert selected_counts["natural_attraction"] == 1
+    assert "cafe" not in selected_counts
+    assert all(selected_counts[category] > 0 for category in categories)
+
+
+def test_response_selection_enforces_limit_and_is_deterministic():
+    places = [categorized_place(index + 1, index / 199, category)
+              for index, category in enumerate(
+                  ["fuel"] * 40 + ["restaurant"] * 40 + ["cafe"] * 30 + ["viewpoint"] * 30
+                  + ["historical_attraction"] * 20 + ["natural_attraction"] * 20
+                  + ["tourist_attraction"] * 20
+              )]
+
+    first = trip_planning.select_places_for_response(places, GEOMETRY, limit=100)
+    second = trip_planning.select_places_for_response(places, GEOMETRY, limit=100)
+
+    assert len(first) == 100
+    assert len(places) > 100
+    assert {place.category for place in first} == {
+        "fuel", "restaurant", "cafe", "viewpoint", "historical_attraction",
+        "natural_attraction", "tourist_attraction",
+    }
+    assert [place.stop_id for place in first] == [place.stop_id for place in second]
+
+
+def test_response_selection_distributes_each_category_across_route():
+    places = [categorized_place(index + 1, index / 100, "restaurant") for index in range(101)]
+
+    selected = trip_planning.select_places_for_response(places, GEOMETRY, limit=10)
+    route = trip_planning.project_geometry(trip_planning.geojson_to_linestring(GEOMETRY))
+    selected_progress = [trip_planning.route_progress_km(route, place) for place in selected]
+
+    assert selected_progress[0] < 1
+    assert selected_progress[-1] > route.length / 1000 - 1
+    assert max(right - left for left, right in zip(selected_progress, selected_progress[1:])) < route.length / 1000 / 5
+
+
+def test_response_selection_deduplicates_by_stop_id_and_handles_empty_input():
+    first = categorized_place(1, 0.1, "viewpoint")
+    duplicate = categorized_place(1, 0.9, "restaurant")
+
+    assert trip_planning.select_places_for_response([first, duplicate], GEOMETRY, limit=10) == [first]
+    assert trip_planning.select_places_for_response([], GEOMETRY, limit=10) == []
+
+
 @pytest.mark.asyncio
 async def test_successful_orchestration_builds_candidates_and_measures_adjacent_pair(monkeypatch):
     places = [station(1, 0.3), station(2, 0.7)]
@@ -157,6 +289,74 @@ async def test_successful_orchestration_builds_candidates_and_measures_adjacent_
     assert captured["station_candidates"][0].detour_distance_km == 4
     assert captured["station_candidates"][0].detour_duration_seconds == 200
     assert captured["station_to_station_distances_km"] == {("node/1", "node/2"): 250}
+
+
+@pytest.mark.asyncio
+async def test_itinerary_uses_only_corridor_places_and_keeps_fuel_separate(monkeypatch):
+    inside = categorized_place(1, 0.35, "restaurant")
+    outside = OSMPlace(
+        stop_id="node/2",
+        osm_type="node",
+        osm_id=2,
+        name="Outside",
+        category="viewpoint",
+        latitude=inside.latitude,
+        longitude=inside.longitude + 0.2,
+        tags={"tourism": "viewpoint"},
+    )
+    fuel = station(3, 0.65)
+    await setup_mocks(monkeypatch, [inside, outside, fuel])
+
+    result = await trip_planning.plan_trip(request())
+
+    # The API's existing discovered-place collection remains unchanged.
+    assert result.places == (inside, outside, fuel)
+    assert [stop.stop_id for stop in result.itinerary.stops] == [inside.stop_id]
+    assert all(stop.category != "fuel" for stop in result.itinerary.stops)
+    assert result.evaluated_station_ids == ("node/3",)
+
+
+@pytest.mark.asyncio
+async def test_itinerary_uses_one_table_request_for_all_shortlist_candidates(monkeypatch):
+    places = [
+        categorized_place(1, 0.2, "restaurant"),
+        categorized_place(2, 0.8, "viewpoint"),
+    ]
+    calls = []
+    await setup_mocks(monkeypatch, places)
+
+    async def capture_table(coordinates, sources, destinations):
+        calls.append((coordinates, sources, destinations))
+        return table_for_request(coordinates, sources, destinations)
+
+    monkeypatch.setattr(trip_planning, "get_route_table", capture_table)
+    result = await trip_planning.plan_trip(request())
+
+    assert len(calls) == 1
+    coordinates, sources, destinations = calls[0]
+    assert len(coordinates) == 4
+    assert sources == [0, 1, 2]
+    assert destinations == [1, 2, 3]
+    assert len(result.itinerary.stops) == 2
+    assert all(stop.detour_distance_km is not None for stop in result.itinerary.stops)
+    assert all(stop.detour_duration_seconds is not None for stop in result.itinerary.stops)
+
+
+@pytest.mark.asyncio
+async def test_itinerary_table_failure_is_warning_and_does_not_fail_trip(monkeypatch):
+    await setup_mocks(monkeypatch, [categorized_place(1, 0.5, "restaurant")])
+
+    async def failed_table(*_args):
+        raise RoutingUnavailableError("test Table outage")
+
+    monkeypatch.setattr(trip_planning, "get_route_table", failed_table)
+    result = await trip_planning.plan_trip(request())
+
+    assert result.places_discovery_status == "available"
+    assert result.itinerary.stops == []
+    assert "OSRM Table request was unavailable" in result.itinerary.summary
+    assert any("Itinerary detours could not be validated" in warning
+               for warning in result.warnings)
 
 
 @pytest.mark.asyncio
@@ -397,6 +597,7 @@ async def test_later_segment_failure_discards_partial_discovery_and_skips_table(
     assert result.places_discovery_status == "unavailable"
     assert result.evaluated_station_ids == ()
     assert result.fuel_plan.recommendations == ()
+    assert result.itinerary.stops == []
     assert any("Place discovery is unavailable" in warning for warning in result.warnings)
 
 

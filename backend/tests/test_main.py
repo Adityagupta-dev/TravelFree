@@ -1,8 +1,12 @@
+from collections import Counter
+import json
+from pathlib import Path
+
 import httpx
 import pytest
 import pytest_asyncio
 
-from app import main, places as places_service, trip_planning
+from app import main, place_discovery, places as places_service, trip_planning
 from app.fuel import FuelResult, FuelStopRecommendation, SequentialFuelPlan
 from app.places import (
     OSMPlace,
@@ -10,6 +14,8 @@ from app.places import (
     OverpassUnavailableError,
 )
 from app.routing import (
+    RouteTableResult,
+    RouteTableWaypoint,
     RoutingMalformedResponseError,
     RoutingUnavailableError,
     UnsupportedLocationError,
@@ -262,6 +268,116 @@ async def test_cors_allows_local_frontend_preflight_and_response(client):
     assert "content-type" in preflight.headers["access-control-allow-headers"].lower()
     response = await client.get("/api/health", headers={"Origin": origin})
     assert response.headers["access-control-allow-origin"] == origin
+
+
+@pytest.mark.asyncio
+async def test_api_uses_v3_database_returns_new_categories_and_preserves_fuel(
+    monkeypatch, client,
+):
+    download_dir = Path(r"C:\Users\ACER\Downloads")
+    v2_path = download_dir / "travelfree-western-zone-v2.sqlite"
+    v3_path = download_dir / "travelfree-western-zone-v3.sqlite"
+    route_path = download_dir / "mumbai-panaji.json"
+    if not all(path.is_file() for path in (v2_path, v3_path, route_path)):
+        pytest.skip("Western Zone integration assets are not available in Downloads")
+
+    route_document = json.loads(route_path.read_text(encoding="utf-8-sig"))
+    geometry = route_document.get("geometry", route_document)
+    route_distance_km = 541.124
+    captured_database_paths = []
+    preselection_counts = []
+    real_open_database = place_discovery.open_database
+    real_discover_places = place_discovery.discover_places
+
+    def capture_database_path(path):
+        captured_database_paths.append(Path(path).resolve())
+        return real_open_database(path)
+
+    async def capture_discovered_counts(route_geometry):
+        places = await real_discover_places(route_geometry)
+        counts = Counter(place.category for place in places)
+        preselection_counts.append({
+            category: counts[category]
+            for category in (
+                "fuel", "restaurant", "cafe", "viewpoint", "historical_attraction",
+                "natural_attraction", "tourist_attraction",
+            )
+        })
+        return places
+
+    async def mocked_route(*_args):
+        return {
+            "distance_km": route_distance_km,
+            "duration_minutes": 500.0,
+            "duration_seconds": 30000.0,
+            "geometry": geometry,
+            "waypoints": None,
+        }
+
+    async def mocked_table(coordinates, sources, destinations):
+        coordinate_count = len(coordinates)
+
+        def progress(coordinate_index):
+            return route_distance_km * coordinate_index / (coordinate_count - 1)
+
+        distances = tuple(tuple(
+            max(0.0, progress(destination) - progress(source))
+            if destination >= source else None
+            for destination in destinations
+        ) for source in sources)
+        durations = tuple(tuple(
+            None if distances[row][column] is None else distances[row][column] * 60
+            for column in range(len(destinations))
+        ) for row in range(len(sources)))
+        return RouteTableResult(
+            distances_km=distances,
+            durations_seconds=durations,
+            sources=tuple(RouteTableWaypoint(tuple(coordinates[index]), 0.0) for index in sources),
+            destinations=tuple(RouteTableWaypoint(tuple(coordinates[index]), 0.0)
+                               for index in destinations),
+        )
+
+    monkeypatch.setattr(place_discovery, "open_database", capture_database_path)
+    monkeypatch.setattr(
+        place_discovery.overpass,
+        "discover_places",
+        lambda *_args: pytest.fail("Unexpected Overpass HTTP fallback"),
+    )
+    monkeypatch.setattr(trip_planning, "discover_places", capture_discovered_counts)
+    monkeypatch.setattr(trip_planning, "get_route", mocked_route)
+    monkeypatch.setattr(trip_planning, "get_route_table", mocked_table)
+    monkeypatch.setenv(place_discovery.DATABASE_ENV, str(v3_path))
+    monkeypatch.setenv(place_discovery.FALLBACK_ENV, "false")
+
+    v3_response = await client.post("/api/trip/plan", json=request_body())
+
+    assert v3_response.status_code == 200
+    v3_payload = v3_response.json()
+    assert v3_payload["places_discovery_status"] == "available"
+    assert preselection_counts[0] == {
+        "fuel": 156,
+        "restaurant": 774,
+        "cafe": 325,
+        "viewpoint": 24,
+        "historical_attraction": 10,
+        "natural_attraction": 0,
+        "tourist_attraction": 30,
+    }
+    assert sum(preselection_counts[0].values()) == 1319
+    assert captured_database_paths[0] == v3_path.resolve()
+    assert len(v3_payload["places"]) == 100
+    response_counts = Counter(place["category"] for place in v3_payload["places"])
+    assert response_counts["historical_attraction"] == 10
+    assert response_counts["tourist_attraction"] == 18
+    assert response_counts["natural_attraction"] == 0
+
+    monkeypatch.setenv(place_discovery.DATABASE_ENV, str(v2_path))
+    v2_response = await client.post("/api/trip/plan", json=request_body())
+
+    assert v2_response.status_code == 200
+    assert captured_database_paths[1] == v2_path.resolve()
+    assert v2_response.json()["places_discovery_status"] == "available"
+    assert v3_payload["fuel_analysis"] == v2_response.json()["fuel_analysis"]
 
 
 @pytest.mark.asyncio

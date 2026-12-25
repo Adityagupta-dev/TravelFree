@@ -24,7 +24,10 @@ from app.schemas import PlaceResult, TripPlanResponse
 from app.trip_planning import select_places_for_response
 
 REQUEST_COUNT = 10
-CATEGORIES = ("fuel", "restaurant", "cafe", "viewpoint")
+CATEGORIES = (
+    "fuel", "restaurant", "cafe", "viewpoint", "historical_attraction",
+    "natural_attraction", "tourist_attraction",
+)
 REQUEST = {
     "origin": "Mumbai",
     "destination": "Panaji",

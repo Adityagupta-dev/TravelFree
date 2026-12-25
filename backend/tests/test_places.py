@@ -10,6 +10,7 @@ from app.places import (
     OverpassMalformedResponseError,
     OverpassUnavailableError,
     build_overpass_query,
+    classify_osm_category,
     discover_places,
     fetch_overpass,
     get_overpass_elements,
@@ -143,6 +144,11 @@ def test_build_overpass_query_includes_expected_categories_and_bbox_order():
     assert 'nwr["amenity"="fuel"](18.6,72.7,19.2,73.3);' in query
     assert 'nwr["amenity"~"^(restaurant|cafe)$"](18.6,72.7,19.2,73.3);' in query
     assert 'nwr["tourism"="viewpoint"](18.6,72.7,19.2,73.3);' in query
+    assert 'nwr["tourism"="attraction"](18.6,72.7,19.2,73.3);' in query
+    assert 'nwr["tourism"="museum"]["historic"](18.6,72.7,19.2,73.3);' in query
+    assert 'nwr["waterway"="waterfall"]' not in query
+    assert 'nwr["historic"]' not in query
+    assert 'nwr["natural"]' not in query
     assert query.endswith("out center tags;")
 
 
@@ -265,6 +271,73 @@ def test_parse_osm_element_maps_supported_amenities(amenity, category):
     assert place is not None
     assert place.category == category
     assert place.name is None
+
+
+@pytest.mark.parametrize(
+    ("tags", "category"),
+    [
+        ({"tourism": "attraction", "historic": "castle"}, "historical_attraction"),
+        ({"tourism": "museum", "historic": "archaeological_site"}, "historical_attraction"),
+        ({"tourism": "attraction", "natural": "peak"}, "natural_attraction"),
+        ({"tourism": "attraction", "waterway": "waterfall"}, "natural_attraction"),
+        ({"tourism": "attraction", "name": "Visitor site"}, "tourist_attraction"),
+    ],
+)
+def test_classify_osm_category_maps_explicit_new_attractions(tags, category):
+    assert classify_osm_category(tags) == category
+    place = parse_osm_element({"type": "node", "id": 18, "lat": 19, "lon": 73, "tags": tags})
+    assert place is not None
+    assert place.category == category
+    assert place.tags == tags
+
+
+@pytest.mark.parametrize(
+    ("tags", "category"),
+    [
+        ({"amenity": "fuel", "tourism": "attraction", "historic": "castle"}, "fuel"),
+        ({"amenity": "restaurant", "tourism": "viewpoint"}, "restaurant"),
+        ({"amenity": "cafe", "tourism": "viewpoint"}, "cafe"),
+        ({"tourism": "viewpoint", "historic": "castle", "natural": "peak"}, "viewpoint"),
+        ({"tourism": "attraction", "historic": "castle", "natural": "peak"}, "historical_attraction"),
+        ({"tourism": "attraction", "natural": "peak", "waterway": "waterfall"}, "natural_attraction"),
+    ],
+)
+def test_classification_precedence_returns_exactly_one_category(tags, category):
+    assert classify_osm_category(tags) == category
+    place = parse_osm_element({"type": "node", "id": 19, "lat": 19, "lon": 73, "tags": tags})
+    assert place is not None
+    assert place.category == category
+
+
+@pytest.mark.parametrize(
+    "tags",
+    [
+        {"historic": "castle"},
+        {"historic": "monument"},
+        {"natural": "peak"},
+        {"natural": "cave_entrance"},
+        {"waterway": "waterfall"},
+    ],
+)
+def test_historic_and_natural_features_without_visitor_interest_are_excluded(tags):
+    assert classify_osm_category(tags) is None
+
+
+def test_overlapping_attraction_tags_create_one_classification_and_keep_all_tags():
+    tags = {
+        "tourism": "attraction",
+        "historic": "castle",
+        "natural": "peak",
+        "name": "Historic Peak Fort",
+        "access": "yes",
+    }
+    data = {"elements": [{"type": "node", "id": 20, "lat": 19, "lon": 73, "tags": tags}]}
+
+    places = parse_overpass_response(data)
+
+    assert len(places) == 1
+    assert places[0].category == "historical_attraction"
+    assert places[0].tags == tags
 
 
 def test_parse_osm_element_preserves_missing_name_as_none():
@@ -645,6 +718,8 @@ def test_query_keeps_nwr_fuel_and_exact_food_categories():
     query = build_overpass_query((18.9, 72.7, 19.2, 73.0))
     assert 'nwr["amenity"="fuel"]' in query
     assert 'nwr["tourism"="viewpoint"]' in query
+    assert 'nwr["tourism"="attraction"]' in query
+    assert 'nwr["tourism"="museum"]["historic"]' in query
     pattern = re.search(r'nwr\["amenity"~"([^"]+)"\]', query).group(1)
     assert all(re.search(pattern, value) for value in ("restaurant", "cafe"))
     assert not any(re.search(pattern, value) for value in ("fast_food", "restaurant;bar", "cafeteria"))

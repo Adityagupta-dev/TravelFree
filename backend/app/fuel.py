@@ -359,61 +359,70 @@ def plan_fuel_stops(
     warnings = []
     previous_station = None
     fuel_at_current_position = current_fuel
-    distance_from_current_to_destination = destination_distance
+    remaining_candidates = ordered
 
-    for candidate in ordered:
-        if previous_station is None:
-            distance_to_candidate = candidate.origin_to_station_driving_distance_km
-        else:
-            pair = (previous_station.station.stop_id, candidate.station.stop_id)
-            if pair not in pairwise_distances:
-                warnings.append(
-                    "Cannot evaluate the next station leg because measured OSRM "
-                    f"distance {pair[0]} -> {pair[1]} is missing; no origin-based "
-                    "distance was reused."
+    while remaining_candidates:
+        feasible = []
+        missing_station_legs = []
+        for candidate in remaining_candidates:
+            if previous_station is None:
+                distance_to_candidate = candidate.origin_to_station_driving_distance_km
+            else:
+                pair = (previous_station.station.stop_id, candidate.station.stop_id)
+                if pair not in pairwise_distances:
+                    missing_station_legs.append(
+                        "Cannot evaluate the next station leg because measured OSRM "
+                        f"distance {pair[0]} -> {pair[1]} is missing; no origin-based "
+                        "distance was reused."
+                    )
+                    continue
+                distance_to_candidate = _finite_number(
+                    "station-to-station distance", pairwise_distances[pair]
                 )
-                continue
-            distance_to_candidate = _finite_number(
-                "station-to-station distance", pairwise_distances[pair]
+
+            arrival = evaluate_fuel_station(
+                current_fuel_l=fuel_at_current_position,
+                tank_capacity_l=tank_capacity,
+                mileage_kmpl=mileage,
+                reserve_fraction=reserve_fraction,
+                distance_to_station_km=distance_to_candidate,
             )
+            if not arrival.reachable:
+                continue
 
-        arrival = evaluate_fuel_station(
-            current_fuel_l=fuel_at_current_position,
-            tank_capacity_l=tank_capacity,
-            mileage_kmpl=mileage,
-            reserve_fraction=reserve_fraction,
-            distance_to_station_km=distance_to_candidate,
-        )
-        if not arrival.reachable:
-            continue
+            post_refill = simulate_full_refill(
+                tank_capacity_l=tank_capacity,
+                mileage_kmpl=mileage,
+                reserve_fraction=reserve_fraction,
+                next_leg_distance_km=candidate.station_to_destination_driving_distance_km,
+            )
+            feasible.append((candidate, arrival, post_refill))
 
-        current_destination_check = evaluate_fuel_station(
-            current_fuel_l=fuel_at_current_position,
-            tank_capacity_l=tank_capacity,
-            mileage_kmpl=mileage,
-            reserve_fraction=reserve_fraction,
-            distance_to_station_km=distance_from_current_to_destination,
-        )
-        if current_destination_check.reachable:
+        if not feasible:
+            warnings.extend(missing_station_legs)
             break
 
-        post_refill = simulate_full_refill(
-            tank_capacity_l=tank_capacity,
-            mileage_kmpl=mileage,
-            reserve_fraction=reserve_fraction,
-            next_leg_distance_km=candidate.station_to_destination_driving_distance_km,
+        # Prefer stations that finish the remaining destination leg after a
+        # full refill. If this trip still needs another stop, retain the
+        # existing multi-stop behavior and choose among reachable candidates.
+        completing = [item for item in feasible if item[2].reachable]
+        selection_pool = completing or feasible
+        candidate, arrival, post_refill = min(
+            selection_pool,
+            key=lambda item: (
+                item[0].detour_distance_km,
+                item[0].detour_duration_seconds,
+                item[0].station.stop_id,
+            ),
         )
-        if post_refill.reachable:
-            reason = (
-                "Required refuel: the destination is beyond current safe range; "
-                "this station is reachable while preserving reserve, and a full "
-                "refill makes the destination leg reachable."
-            )
-        else:
-            reason = (
-                "Required first refuel: the destination remains beyond safe range "
-                "after a full refill; another measured station-to-station leg is needed."
-            )
+        reason = (
+            "Required refuel: the destination is beyond current safe range; "
+            "this station is reachable while preserving reserve, and a full "
+            "refill makes the destination leg reachable."
+            if post_refill.reachable
+            else "Required first refuel: the destination remains beyond safe range "
+            "after a full refill; another measured station-to-station leg is needed."
+        )
         recommendations.append(FuelStopRecommendation(
             station=candidate.station,
             stop_kind="required",
@@ -427,9 +436,11 @@ def plan_fuel_stops(
 
         if post_refill.reachable:
             return SequentialFuelPlan(tuple(recommendations), tuple(warnings))
+
+        candidate_index = remaining_candidates.index(candidate)
+        remaining_candidates = remaining_candidates[candidate_index + 1:]
         previous_station = candidate
         fuel_at_current_position = tank_capacity
-        distance_from_current_to_destination = candidate.station_to_destination_driving_distance_km
 
     if not ordered:
         warnings.append(

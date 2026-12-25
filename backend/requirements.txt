@@ -1,9 +1,14 @@
+# Backend runtime dependencies
 fastapi
 uvicorn[standard]
 httpx
-shapely
 pydantic
-pytest
-pytest-asyncio
 shapely==2.2.0
 pyproj==3.8.0
+
+# Development and test dependencies
+pytest
+pytest-asyncio
+
+# Required by scripts/ingest_osm_places.py for PBF ingestion
+osmium

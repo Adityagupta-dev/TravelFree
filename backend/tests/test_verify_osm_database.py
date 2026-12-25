@@ -17,7 +17,15 @@ def make_database(tmp_path, places):
 
 
 def place(number, lon, lat, category="fuel", kind="node"):
-    tags = {"tourism": "viewpoint"} if category == "viewpoint" else {"amenity": category}
+    tags = {
+        "fuel": {"amenity": "fuel"},
+        "restaurant": {"amenity": "restaurant"},
+        "cafe": {"amenity": "cafe"},
+        "viewpoint": {"tourism": "viewpoint"},
+        "historical_attraction": {"tourism": "attraction", "historic": "castle"},
+        "natural_attraction": {"tourism": "attraction", "natural": "peak"},
+        "tourist_attraction": {"tourism": "attraction"},
+    }[category]
     return OSMPlace(f"{kind}/{number}", kind, number, None, category, lat, lon, tags)
 
 
@@ -25,17 +33,23 @@ def test_verification_and_benchmarks_are_read_only(tmp_path):
     path = make_database(tmp_path, [
         place(1, 72.88, 19.07), place(2, 73.0, 18.5, "restaurant", "way"),
         place(3, 73.83, 15.49, "viewpoint", "relation"), place(4, 73.1, 17, "cafe"),
+        place(5, 73.2, 17.1, "historical_attraction"),
+        place(6, 73.3, 17.2, "natural_attraction"),
+        place(7, 73.4, 17.3, "tourist_attraction"),
     ])
     original = path.read_bytes()
     report = verify.verify_and_benchmark(path, runs=2)
     assert report["passed"]
     check = report["verification"]
-    assert check["places_count"] == check["rtree_count"] == 4
-    assert check["by_category"] == {"fuel": 1, "restaurant": 1, "cafe": 1, "viewpoint": 1}
-    assert check["by_osm_type"] == {"node": 2, "way": 1, "relation": 1}
+    assert check["places_count"] == check["rtree_count"] == 7
+    assert check["by_category"] == {
+        "fuel": 1, "restaurant": 1, "cafe": 1, "viewpoint": 1,
+        "historical_attraction": 1, "natural_attraction": 1, "tourist_attraction": 1,
+    }
+    assert check["by_osm_type"] == {"node": 5, "way": 1, "relation": 1}
     assert check["missing_rtree_entries"] == check["orphaned_rtree_entries"] == 0
     assert report["benchmarks"]["empty"]["rtree_count"] == 0
-    assert report["benchmarks"]["broad"]["rtree_count"] == 4
+    assert report["benchmarks"]["broad"]["rtree_count"] == 7
     for result in report["benchmarks"].values():
         assert result["results_match"] and result["spatial_index_in_query_plan"]
         assert any("VIRTUAL TABLE INDEX" in line for line in result["explain_query_plan"])

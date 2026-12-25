@@ -2,10 +2,22 @@ import { useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { defaultTripValues, toTripFormData, validateTripForm } from '../forms/tripForm'
 import { planTrip } from '../services/tripService'
-import type { TripPlanResponse } from '../types/api'
+import ItineraryPanel from './ItineraryPanel'
+import TripMap from './TripMap'
+import type { PlaceCategory, TripPlanResponse } from '../types/api'
 import type { FuelType, TripFormValues } from '../types/trip'
 
 type TextFieldName = Exclude<keyof TripFormValues, 'fuelType'>
+
+const allCategoriesVisible: Record<PlaceCategory, boolean> = {
+  fuel: true,
+  restaurant: true,
+  cafe: true,
+  viewpoint: true,
+  historical_attraction: true,
+  natural_attraction: true,
+  tourist_attraction: true,
+}
 
 interface FieldProps {
   name: TextFieldName
@@ -48,6 +60,8 @@ export default function TripPlannerForm() {
   const [trip, setTrip] = useState<TripPlanResponse | null>(null)
   const [requestError, setRequestError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
+  const [selectedPlaceId, setSelectedPlaceId] = useState<string | null>(null)
+  const [visibleCategories, setVisibleCategories] = useState({ ...allCategoriesVisible })
   const requestInFlight = useRef(false)
   const errors = submitted ? validateTripForm(values) : {}
   // The API also includes a general fuel-estimate disclaimer in top-level warnings.
@@ -64,6 +78,7 @@ export default function TripPlannerForm() {
     setValues((previous) => ({ ...previous, [name]: value }))
     setTrip(null)
     setRequestError(null)
+    setSelectedPlaceId(null)
   }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -81,6 +96,8 @@ export default function TripPlannerForm() {
     requestInFlight.current = true
     setLoading(true)
     setTrip(null)
+    setSelectedPlaceId(null)
+    setVisibleCategories({ ...allCategoriesVisible })
     setRequestError(null)
     try {
       setTrip(await planTrip(toTripFormData(values)))
@@ -90,6 +107,14 @@ export default function TripPlannerForm() {
       requestInFlight.current = false
       setLoading(false)
     }
+  }
+
+  function selectItineraryStop(stopId: string) {
+    const stop = trip?.itinerary.stops.find((candidate) => candidate.stop_id === stopId)
+    if (stop && !visibleCategories[stop.category]) {
+      setVisibleCategories((current) => ({ ...current, [stop.category]: true }))
+    }
+    setSelectedPlaceId(stopId)
   }
 
   return (
@@ -117,6 +142,7 @@ export default function TripPlannerForm() {
                 setValues((previous) => ({ ...previous, fuelType: event.target.value as FuelType }))
                 setTrip(null)
                 setRequestError(null)
+                setSelectedPlaceId(null)
               }}
               className="w-full rounded-xl border border-[#cbd5c9] bg-[#fcfcf8] px-4 py-3 outline-none focus:ring-2 focus:ring-[#52715e]"
             >
@@ -150,6 +176,30 @@ export default function TripPlannerForm() {
                   <> · {trip.fuel_analysis.recommended_stops.length} recommended fuel stops</>
                 )}
               </p>
+              <TripMap
+                geometry={trip.route.geometry}
+                fuelStops={trip.fuel_analysis.recommended_stops}
+                places={trip.places}
+                itineraryStops={trip.itinerary.stops}
+                visibleCategories={visibleCategories}
+                onCategoryVisibilityChange={(category, visible) => {
+                  setVisibleCategories((current) => ({ ...current, [category]: visible }))
+                }}
+                selectedPlaceId={selectedPlaceId}
+                onSelectedPlaceChange={setSelectedPlaceId}
+              />
+              <ItineraryPanel
+                itinerary={trip.itinerary}
+                selectedStopId={selectedPlaceId}
+                onSelectStop={selectItineraryStop}
+              />
+              {trip.places_discovery_status === 'available'
+                && trip.places.length === 0
+                && trip.itinerary.stops.length === 0 && (
+                <p className="mt-3 rounded-lg border border-[#d9dfd4] bg-white p-3 text-sm text-[#50655e]">
+                  Place discovery completed, but no mapped places were found for this route.
+                </p>
+              )}
               <p className="mt-2">
                 Additional fuel required to complete the journey while retaining reserve:{' '}
                 {trip.fuel_analysis.additional_fuel_required_l.toLocaleString(undefined, { maximumFractionDigits: 2 })} L

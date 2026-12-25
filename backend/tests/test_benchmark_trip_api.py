@@ -40,7 +40,10 @@ def payload():
 
 def test_response_summary_and_snapshot_match(tmp_path):
     result, summary = bench.response_summary(payload())
-    assert summary["places_by_category"] == {"fuel": 1, "restaurant": 0, "cafe": 0, "viewpoint": 0}
+    assert summary["places_by_category"] == {
+        "fuel": 1, "restaurant": 0, "cafe": 0, "viewpoint": 0,
+        "historical_attraction": 0, "natural_attraction": 0, "tourist_attraction": 0,
+    }
     assert summary["fuel_stop_recommendations"][0]["detour_distance_km"] == -0.5
     assert summary["warnings"] == ["plan warning"]
     assert bench.check_local_snapshot(result, database(tmp_path))["matches"]
