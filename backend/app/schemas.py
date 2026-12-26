@@ -2,7 +2,7 @@ from datetime import datetime
 import math
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, BeforeValidator, Field, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
 
 
 def _finite_numeric(value):
@@ -28,6 +28,9 @@ PlaceCategory = Literal[
 ItineraryPlaceCategory = Literal[
     "restaurant", "cafe", "viewpoint", "historical_attraction",
     "natural_attraction", "tourist_attraction",
+]
+ItineraryMetadataKey = Literal[
+    "cuisine", "historic", "tourism", "leisure", "natural", "description",
 ]
 
 
@@ -112,11 +115,27 @@ class ItineraryStop(BaseModel):
     detour_distance_km: FiniteNumber | None = None
     # OSRM route variation can yield a signed difference, like distance.
     detour_duration_seconds: FiniteNumber | None = None
+    metadata: dict[ItineraryMetadataKey, str] = Field(default_factory=dict)
 
 
 class ItineraryResult(BaseModel):
     summary: str = ""
     stops: list[ItineraryStop] = Field(default_factory=list)
+
+
+class StopExplanation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    stop_id: str
+    explanation: str = Field(min_length=1)
+
+
+class TripExplanationResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    summary: str
+    stop_explanations: list[StopExplanation] = Field(default_factory=list)
+    referenced_stop_ids: list[str] = Field(default_factory=list)
 
 
 class TripPlanResponse(BaseModel):
@@ -125,4 +144,5 @@ class TripPlanResponse(BaseModel):
     places_discovery_status: PlacesDiscoveryStatus
     places: list[PlaceResult] = Field(default_factory=list)
     itinerary: ItineraryResult = Field(default_factory=ItineraryResult)
+    ai_explanation: TripExplanationResult | None = None
     warnings: list[str] = Field(default_factory=list)

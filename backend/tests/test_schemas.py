@@ -92,6 +92,7 @@ def test_typed_itinerary_response_serializes_route_order_and_unknown_detours():
     assert dumped["itinerary"]["stops"][0]["route_progress_km"] == 125.4
     assert dumped["itinerary"]["stops"][0]["detour_distance_km"] is None
     assert dumped["itinerary"]["stops"][0]["detour_duration_seconds"] is None
+    assert dumped["itinerary"]["stops"][0]["metadata"] == {}
 
 
 def test_itinerary_detour_duration_preserves_signed_measurement():

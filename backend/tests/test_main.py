@@ -1,10 +1,12 @@
 from collections import Counter
+from dataclasses import replace
 import json
 from pathlib import Path
 
 import httpx
 import pytest
 import pytest_asyncio
+from langchain_google_genai.chat_models import GoogleGenerativeAIError
 
 from app import main, place_discovery, places as places_service, trip_planning
 from app.fuel import FuelResult, FuelStopRecommendation, SequentialFuelPlan
@@ -21,6 +23,8 @@ from app.routing import (
     UnsupportedLocationError,
 )
 from app.trip_planning import TripPlanningResult
+from app.itinerary_graph import ExplanationProviderError, ExplanationValidationError
+from app.schemas import ItineraryResult, ItineraryStop
 
 
 GEOMETRY = {
@@ -93,6 +97,13 @@ async def client():
         yield test_client
 
 
+@pytest.fixture(autouse=True)
+def disable_live_ai_by_default(monkeypatch):
+    """Keep endpoint tests deterministic unless a test explicitly injects a fake."""
+    monkeypatch.setenv("TRAVELFREE_LLM_ENABLED", "false")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+
 @pytest.mark.asyncio
 async def test_complete_response_maps_required_optional_stops_and_signed_detour(monkeypatch, client):
     first = place(1, 0.3)
@@ -133,6 +144,39 @@ async def test_complete_response_maps_required_optional_stops_and_signed_detour(
     assert payload["itinerary"] == {"summary": "", "stops": []}
 
 
+@pytest.mark.asyncio
+async def test_api_response_preserves_itinerary_stop_metadata(monkeypatch, client):
+    planned = replace(
+        result(),
+        itinerary=ItineraryResult(
+            summary="One measured stop.",
+            stops=[
+                ItineraryStop(
+                    stop_id="node/45",
+                    name="Old Fort",
+                    category="historical_attraction",
+                    latitude=18.0,
+                    longitude=73.0,
+                    sequence=1,
+                    route_progress_km=100,
+                    detour_distance_km=2,
+                    detour_duration_seconds=120,
+                    metadata={"historic": "fort", "description": "Coastal landmark"},
+                )
+            ],
+        ),
+    )
+    monkeypatch.setattr(main, "run_trip_planning", lambda request: _return(planned))
+
+    response = await client.post("/api/trip/plan", json=request_body())
+
+    assert response.status_code == 200
+    assert response.json()["itinerary"]["stops"][0]["metadata"] == {
+        "historic": "fort",
+        "description": "Coastal landmark",
+    }
+
+
 @pytest.mark.parametrize("category", ["fuel", "restaurant", "cafe", "viewpoint"])
 @pytest.mark.asyncio
 async def test_response_places_are_capped_and_distributed_across_route(monkeypatch, client, category):
@@ -170,6 +214,133 @@ async def test_no_discovered_places_returns_empty_list(monkeypatch, client):
     assert response.status_code == 200
     assert response.json()["places"] == []
     assert response.json()["places_discovery_status"] == "available"
+
+
+@pytest.mark.asyncio
+async def test_ai_disabled_returns_deterministic_response_unchanged(monkeypatch, client):
+    monkeypatch.setenv("TRAVELFREE_LLM_ENABLED", "false")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(main, "run_trip_planning", lambda request: _return(result()))
+    monkeypatch.setattr(
+        main,
+        "get_explanation_model",
+        lambda: pytest.fail("Model factory must not be called when AI is disabled"),
+    )
+
+    response = await client.post("/api/trip/plan", json=request_body())
+    payload = response.json()
+
+    assert response.status_code == 200
+    assert payload["route"]["distance_km"] == 541.0
+    assert payload["places"] == []
+    assert payload["itinerary"] == {"summary": "", "stops": []}
+    assert payload["ai_explanation"] is None
+
+
+@pytest.mark.asyncio
+async def test_missing_api_key_returns_deterministic_response_unchanged(monkeypatch, client):
+    monkeypatch.setenv("TRAVELFREE_LLM_ENABLED", "true")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr(main, "run_trip_planning", lambda request: _return(result()))
+    monkeypatch.setattr(
+        main,
+        "get_explanation_model",
+        lambda: pytest.fail("Model factory must not be called without an API key"),
+    )
+
+    response = await client.post("/api/trip/plan", json=request_body())
+
+    assert response.status_code == 200
+    assert response.json()["ai_explanation"] is None
+    assert response.json()["fuel_analysis"]["estimated_fuel_required_l"] == 27.05
+
+
+@pytest.mark.asyncio
+async def test_successful_fake_model_invocation_adds_explanation(monkeypatch, client):
+    monkeypatch.setenv("TRAVELFREE_LLM_ENABLED", "true")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(main, "run_trip_planning", lambda request: _return(result()))
+
+    class FakeModel:
+        async def ainvoke(self, prompt):
+            assert '"origin": "Mumbai"' in prompt
+            assert '"destination": "Panaji"' in prompt
+            return {"summary": "The trip has a validated deterministic plan."}
+
+    monkeypatch.setattr(main, "get_explanation_model", lambda: FakeModel())
+
+    response = await client.post("/api/trip/plan", json=request_body())
+    payload = response.json()
+
+    assert response.status_code == 200
+    assert payload["ai_explanation"] == {
+        "summary": "The trip has a validated deterministic plan.",
+        "stop_explanations": [],
+        "referenced_stop_ids": [],
+    }
+    assert payload["route"]["distance_km"] == 541.0
+    assert payload["fuel_analysis"]["estimated_fuel_required_l"] == 27.05
+
+
+@pytest.mark.asyncio
+async def test_model_failure_preserves_deterministic_response(monkeypatch, client, caplog):
+    monkeypatch.setenv("TRAVELFREE_LLM_ENABLED", "true")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(main, "run_trip_planning", lambda request: _return(result()))
+
+    class FailingModel:
+        async def ainvoke(self, prompt):
+            raise GoogleGenerativeAIError(
+                "provider details containing sensitive request data"
+            )
+
+    monkeypatch.setattr(main, "get_explanation_model", lambda: FailingModel())
+
+    response = await client.post("/api/trip/plan", json=request_body())
+
+    assert response.status_code == 200
+    assert response.json()["ai_explanation"] is None
+    assert response.json()["route"]["distance_km"] == 541.0
+    assert "ExplanationProviderError" in caplog.text
+    assert "sensitive request data" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_invalid_ai_output_preserves_deterministic_response(monkeypatch, client, caplog):
+    monkeypatch.setenv("TRAVELFREE_LLM_ENABLED", "true")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(main, "run_trip_planning", lambda request: _return(result()))
+
+    class InvalidModel:
+        async def ainvoke(self, prompt):
+            return {"summary": "Invalid output.", "unexpected": "field"}
+
+    monkeypatch.setattr(main, "get_explanation_model", lambda: InvalidModel())
+
+    response = await client.post("/api/trip/plan", json=request_body())
+
+    assert response.status_code == 200
+    assert response.json()["ai_explanation"] is None
+    assert response.json()["route"]["distance_km"] == 541.0
+    assert "ExplanationValidationError" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [KeyError("bug"), AttributeError("bug"), TypeError("bug")])
+async def test_unexpected_ai_integration_errors_propagate(monkeypatch, client, error):
+    monkeypatch.setenv("TRAVELFREE_LLM_ENABLED", "true")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(main, "run_trip_planning", lambda request: _return(result()))
+    monkeypatch.setattr(main, "is_explanation_configured", lambda: True)
+    monkeypatch.setattr(main, "get_explanation_model", lambda: object())
+
+    def broken_graph(_model):
+        raise error
+
+    monkeypatch.setattr(main, "build_itinerary_explanation_graph", broken_graph)
+
+    with pytest.raises(type(error), match="bug"):
+        await client.post("/api/trip/plan", json=request_body())
 
 
 @pytest.mark.asyncio
@@ -274,7 +445,7 @@ async def test_cors_allows_local_frontend_preflight_and_response(client):
 async def test_api_uses_v3_database_returns_new_categories_and_preserves_fuel(
     monkeypatch, client,
 ):
-    download_dir = Path(r"C:\Users\ACER\Downloads")
+    download_dir = Path.home() / "Downloads"
     v2_path = download_dir / "travelfree-western-zone-v2.sqlite"
     v3_path = download_dir / "travelfree-western-zone-v3.sqlite"
     route_path = download_dir / "mumbai-panaji.json"

@@ -15,6 +15,14 @@ NON_FUEL_CATEGORIES = (
     "restaurant", "cafe", "viewpoint", "historical_attraction",
     "natural_attraction", "tourist_attraction",
 )
+ITINERARY_METADATA_VALUE_LIMITS = {
+    "cuisine": 100,
+    "historic": 100,
+    "tourism": 100,
+    "leisure": 100,
+    "natural": 100,
+    "description": 240,
+}
 
 
 @dataclass(frozen=True)
@@ -23,6 +31,19 @@ class ItineraryCandidate:
     route_progress_km: float
     detour_distance_km: float | None = None
     detour_duration_seconds: float | None = None
+
+
+def _selected_place_metadata(tags: dict[str, str]) -> dict[str, str]:
+    """Copy a bounded, explicit whitelist of descriptive OSM tags."""
+    metadata: dict[str, str] = {}
+    for key, max_length in ITINERARY_METADATA_VALUE_LIMITS.items():
+        value = tags.get(key)
+        if not isinstance(value, str):
+            continue
+        cleaned = value.strip()
+        if cleaned:
+            metadata[key] = cleaned[:max_length].rstrip()
+    return metadata
 
 
 def _validate_limit(limit: int, maximum: int, name: str) -> None:
@@ -243,6 +264,7 @@ def build_measured_itinerary(
                 route_progress_km=candidate.route_progress_km,
                 detour_distance_km=candidate.detour_distance_km,
                 detour_duration_seconds=candidate.detour_duration_seconds,
+                metadata=_selected_place_metadata(candidate.place.tags),
             )
             for index, candidate in enumerate(selected, start=1)
         ],

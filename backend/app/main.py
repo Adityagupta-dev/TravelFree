@@ -4,9 +4,17 @@ from contextlib import nullcontext
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import ValidationError
 
 from app.places import OverpassMalformedResponseError, OverpassUnavailableError
 from app.performance import TIMING_HEADER, collect_stage_timings, measure_stage
+from app.itinerary_graph import (
+    ExplanationProviderError,
+    ExplanationValidationError,
+    TripExplanationContext,
+    build_itinerary_explanation_graph,
+)
+from app.llm_provider import get_explanation_model, is_explanation_configured
 from app.routing import (
     RoutingMalformedResponseError,
     RoutingUnavailableError,
@@ -17,6 +25,7 @@ from app.schemas import (
     FuelStopResult,
     PlaceResult,
     RouteResult,
+    TripExplanationResult,
     TripPlanRequest,
     TripPlanResponse,
 )
@@ -36,6 +45,7 @@ def _configure_app_logging() -> None:
         app_logger.addHandler(handler)
 
 
+logger = logging.getLogger(__name__)
 _configure_app_logging()
 
 app = FastAPI(title="TravelFree API", version="0.1.0")
@@ -62,12 +72,58 @@ async def plan_trip(request: TripPlanRequest, http_request: Request, response: R
         result = await _plan_trip(request)
         with measure_stage("response_construction"):
             payload = _build_trip_response(result)
+        payload = await _add_optional_ai_explanation(request, payload)
     if collect:
         response.headers[TIMING_HEADER] = json.dumps(
             {stage: round(seconds, 6) for stage, seconds in timings.items()},
             separators=(",", ":"), allow_nan=False,
         )
     return payload
+
+
+async def _add_optional_ai_explanation(
+    request: TripPlanRequest,
+    response_payload: TripPlanResponse,
+) -> TripPlanResponse:
+    """Add advisory prose while keeping deterministic response data intact."""
+    if not is_explanation_configured():
+        return response_payload
+
+    model = get_explanation_model()
+    if model is None:
+        return response_payload
+
+    context = TripExplanationContext(
+        origin=request.origin,
+        destination=request.destination,
+        route_distance_km=response_payload.route.distance_km,
+        route_duration_minutes=response_payload.route.duration_minutes,
+        itinerary=response_payload.itinerary,
+        fuel_stops=response_payload.fuel_analysis.recommended_stops,
+        planning_warnings=[
+            *response_payload.warnings,
+            *response_payload.fuel_analysis.warnings,
+        ],
+    )
+    graph = build_itinerary_explanation_graph(model)
+    try:
+        state = await graph.ainvoke({"context": context})
+        try:
+            explanation = TripExplanationResult.model_validate(state["result"])
+        except ValidationError as exc:
+            # Only this Pydantic result boundary is expected model validation.
+            raise ExplanationValidationError(
+                "Explanation graph returned invalid structured output."
+            ) from exc
+        return response_payload.model_copy(update={"ai_explanation": explanation})
+    except (ExplanationProviderError, ExplanationValidationError) as exc:
+        # Provider exception text can include sensitive request details; only log its type.
+        logger.warning(
+            "Optional AI explanation failed; deterministic response retained "
+            "(error_type=%s).",
+            type(exc).__name__,
+        )
+        return response_payload
 
 
 async def _plan_trip(request: TripPlanRequest):

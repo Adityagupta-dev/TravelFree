@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import pytest
 
 from app.itinerary import (
@@ -7,6 +9,7 @@ from app.itinerary import (
     attach_table_detours,
     build_itinerary_shortlist,
     build_itinerary,
+    build_measured_itinerary,
     select_measured_itinerary_candidates,
     select_balanced_itinerary_candidates,
 )
@@ -98,6 +101,65 @@ def test_itinerary_stop_detours_are_unknown_not_zero():
     stop = itinerary.stops[0]
     assert stop.detour_distance_km is None
     assert stop.detour_duration_seconds is None
+    assert stop.metadata == {}
+
+
+def test_measured_itinerary_preserves_only_trimmed_approved_metadata():
+    candidate_place = replace(
+        place(1, 0.5),
+        tags={
+            "cuisine": "  konkani  ",
+            "historic": " fort ",
+            "tourism": " museum ",
+            "leisure": " park ",
+            "natural": " beach ",
+            "description": " Coastal landmark ",
+            "amenity": "restaurant",
+            "opening_hours": "Mo-Su 09:00-17:00",
+            "website": "https://example.test",
+        },
+    )
+    itinerary, over_limit = build_measured_itinerary(
+        [ItineraryCandidate(candidate_place, 100, 2.0, 120.0)], 15
+    )
+
+    assert over_limit == 0
+    assert itinerary.stops[0].metadata == {
+        "cuisine": "konkani",
+        "historic": "fort",
+        "tourism": "museum",
+        "leisure": "park",
+        "natural": "beach",
+        "description": "Coastal landmark",
+    }
+
+
+@pytest.mark.parametrize(
+    "tags",
+    [
+        {},
+        {"cuisine": "  ", "description": "\t", "amenity": "cafe"},
+        {"amenity": "restaurant", "opening_hours": "Mo-Su 09:00-17:00"},
+    ],
+)
+def test_measured_itinerary_uses_empty_metadata_for_missing_or_blank_tags(tags):
+    candidate_place = replace(place(1, 0.5), tags=tags)
+    itinerary, _ = build_measured_itinerary(
+        [ItineraryCandidate(candidate_place, 100, 2.0, 120.0)], 15
+    )
+
+    assert itinerary.stops[0].metadata == {}
+
+
+def test_measured_itinerary_truncates_long_description():
+    candidate_place = replace(
+        place(1, 0.5), tags={"description": "x" * 1000}
+    )
+    itinerary, _ = build_measured_itinerary(
+        [ItineraryCandidate(candidate_place, 100, 2.0, 120.0)], 15
+    )
+
+    assert itinerary.stops[0].metadata["description"] == "x" * 240
 
 def test_six_categories_with_five_slots_use_deterministic_tie_breaking():
     categories = (
