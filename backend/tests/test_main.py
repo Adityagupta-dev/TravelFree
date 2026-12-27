@@ -5,12 +5,15 @@ import json
 from pathlib import Path
 
 import httpx
+import httpx2
 import pytest
 import pytest_asyncio
-from langchain_google_genai.chat_models import GoogleGenerativeAIError
+from google.genai.errors import ServerError
+from langchain_core.exceptions import OutputParserException
+from langchain_google_genai.chat_models import GoogleAPIError, GoogleGenerativeAIError, GoogleTimeoutError
 
 from app import main, place_discovery, places as places_service, trip_planning
-from app import latency
+from app import itinerary_graph, latency
 from app.fuel import FuelResult, FuelStopRecommendation, SequentialFuelPlan
 from app.places import (
     OSMPlace,
@@ -742,12 +745,59 @@ async def test_trip_latency_cold_warm_and_timeout(monkeypatch, client, enrichmen
             assert stages[stage] == 1
         assert stages["trip.ai.batch.cache_read"] == 3
         assert stages["trip.ai.batch.cache_write"] == stages["trip.ai.batch.fetch.http"] == (3 if cold else 0)
+        invocation = next(e for e in events if e["stage"] == "trip.ai.graph.model")
+        assert invocation["deadline_seconds"] == 20.0
+        assert invocation["provider_timeout_seconds"] == 15.0
+        assert invocation["outcome"] == ("success" if cold else "provider_timeout")
         if not cold:
-            invocation = next(e for e in events if e["stage"] == "trip.ai.graph.model")
             assert invocation["error_type"] == "TimeoutError"
         for sensitive in ("private details", "Trip context JSON", "test-key", "test@example.org"):
             assert sensitive not in json.dumps(events)
     assert len(calls) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error,outcome", [
+    (None, "deadline_timeout"),
+    (httpx2.ReadTimeout("private details"), "provider_timeout"),
+    (httpx.ConnectTimeout("private details"), "provider_timeout"),
+    (GoogleTimeoutError("private details"), "provider_timeout"),
+    (httpx2.ConnectError("private details"), "provider_error"),
+    (GoogleAPIError(503, {"message": "private details"}), "provider_error"),
+    (ServerError(500, {"message": "private details"}), "provider_error"),
+    (OutputParserException("private details"), "validation_error"),
+])
+async def test_model_failure_outcome_preserves_entire_plan(monkeypatch, client, caplog, error, outcome):
+    monkeypatch.setattr(latency.logger, "handlers", [caplog.handler])
+    monkeypatch.setattr(latency.logger, "propagate", False)
+    monkeypatch.setattr(main, "run_trip_planning", lambda request: _return(result()))
+    baseline = await client.post("/api/trip/plan", json=request_body())
+    assert baseline.status_code == 200 and baseline.json()["ai_explanation"] is None
+    caplog.clear()
+    monkeypatch.setattr(main, "is_explanation_configured", lambda: True)
+    if error is None:
+        # Exercise real asyncio cancellation without waiting for the production deadline.
+        monkeypatch.setattr(itinerary_graph, "MODEL_DEADLINE_SECONDS", 0.01)
+
+    class Model:
+        async def ainvoke(self, prompt):
+            if error is not None:
+                raise error
+            await asyncio.sleep(30)
+            pytest.fail("the invocation deadline did not fire")
+
+    monkeypatch.setattr(main, "get_explanation_model", Model)
+    response = await asyncio.wait_for(client.post("/api/trip/plan", json=request_body()), timeout=2)
+    assert response.status_code == 200
+    assert response.json() == baseline.json()
+    events = [json.loads(r.getMessage()) for r in caplog.records if r.name == "app.latency"]
+    (invocation,) = [e for e in events if e["stage"] == "trip.ai.graph.model"]
+    assert invocation["request_id"] == events[-1]["request_id"]
+    assert invocation["outcome"] == outcome
+    assert invocation["deadline_seconds"] == (0.01 if error is None else 20.0)
+    assert invocation["provider_timeout_seconds"] == 15.0
+    assert "private details" not in caplog.text
+    assert "Trip context JSON" not in caplog.text
 
 
 @pytest.mark.asyncio

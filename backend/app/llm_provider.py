@@ -5,7 +5,7 @@ import os
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_google_genai.chat_models import GoogleGenerativeAIError
 
-from app.itinerary_graph import ExplanationDraft, ExplanationProviderError
+from app.itinerary_graph import PROVIDER_TIMEOUT_SECONDS, ExplanationDraft, ExplanationProviderError
 
 
 GEMINI_MODEL = "gemini-3.8-flash"
@@ -40,6 +40,8 @@ def get_explanation_model():
         model = ChatGoogleGenerativeAI(
             model=GEMINI_MODEL,
             google_api_key=api_key,
+            timeout=PROVIDER_TIMEOUT_SECONDS,
+            max_retries=1,  # LangChain passes this as the SDK's total attempt count.
         )
         return model.with_structured_output(ExplanationDraft)
     except GoogleGenerativeAIError as exc:

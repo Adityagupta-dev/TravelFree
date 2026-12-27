@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timezone
 import json
 
@@ -386,6 +387,23 @@ async def test_model_exception_is_propagated():
 
     with pytest.raises(ExplanationProviderError, match="model invocation failed"):
         await graph.ainvoke({"context": context()})
+
+
+@pytest.mark.asyncio
+async def test_external_cancellation_propagates_during_model_call():
+    started = asyncio.Event()
+
+    class WaitingModel:
+        async def ainvoke(self, prompt):
+            started.set()
+            await asyncio.Event().wait()
+
+    graph = build_itinerary_explanation_graph(WaitingModel())
+    task = asyncio.create_task(graph.ainvoke({"context": context()}))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
 
 
 @pytest.mark.asyncio

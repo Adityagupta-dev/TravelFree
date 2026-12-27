@@ -72,6 +72,8 @@ def test_api_key_is_passed_explicitly(monkeypatch):
     assert captured == {
         "model": llm_provider.GEMINI_MODEL,
         "google_api_key": "test-key",
+        "timeout": 15.0,
+        "max_retries": 1,
     }
 
 

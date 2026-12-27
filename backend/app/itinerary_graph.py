@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from collections.abc import Mapping
 from typing import Protocol, TypedDict
 
 import httpx
+import httpx2
+from google.genai.errors import APIError
+from langchain_core.exceptions import ModelTimeoutError, OutputParserException
 from langchain_google_genai.chat_models import GoogleGenerativeAIError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
@@ -21,6 +25,10 @@ from app.schemas import (
     StopExplanation,
     TripExplanationResult,
 )
+
+
+PROVIDER_TIMEOUT_SECONDS = 15.0
+MODEL_DEADLINE_SECONDS = 20.0
 
 
 def _verified_enrichments(value) -> dict[str, PlaceEnrichment]:
@@ -187,24 +195,32 @@ async def generate_explanation(
             "amenities, opening hours or access information from historical descriptions.\n\n"
         )
     prompt += f"Trip context JSON:\n{context_json}"
-    try:
-        with timed("trip.ai.graph.model"):
-            response = await model.ainvoke(prompt)
-    except ValidationError as exc:
-        # Structured-output parsers use Pydantic validation for malformed output.
-        raise ExplanationValidationError(
-            "Explanation model returned invalid structured output."
-        ) from exc
-    except (GoogleGenerativeAIError, httpx.HTTPError, TimeoutError, ConnectionError) as exc:
-        # This boundary is only the injected model call; graph code stays visible.
-        raise ExplanationProviderError("Explanation model invocation failed.") from exc
-    try:
-        draft = ExplanationDraft.model_validate(response)
-    except ValidationError as exc:
-        raise ExplanationValidationError(
-            "Explanation model returned invalid structured output."
-        ) from exc
-    return {"draft": draft}
+    with timed("trip.ai.graph.model", deadline_seconds=MODEL_DEADLINE_SECONDS,
+               provider_timeout_seconds=PROVIDER_TIMEOUT_SECONDS) as timing:
+        deadline = asyncio.timeout(MODEL_DEADLINE_SECONDS)
+        try:
+            async with deadline:
+                response = await model.ainvoke(prompt)
+            draft = ExplanationDraft.model_validate(response)
+        except (ValidationError, OutputParserException) as exc:
+            timing["outcome"] = "validation_error"
+            cause = exc
+        except (TimeoutError, ModelTimeoutError, httpx.TimeoutException, httpx2.TimeoutException) as exc:
+            timing["outcome"] = "deadline_timeout" if deadline.expired() else "provider_timeout"
+            cause = exc
+        except (GoogleGenerativeAIError, APIError, httpx.HTTPError, httpx2.HTTPError, ConnectionError) as exc:
+            timing["outcome"] = "provider_error"
+            cause = exc
+        else:
+            timing["outcome"] = "success"
+            return {"draft": draft}
+        # Preserve the original error type in the timing event before translating
+        # to the graph's fallback exceptions. Never log the provider message.
+        timing["error_type"] = type(cause).__name__
+
+    if isinstance(cause, (ValidationError, OutputParserException)):
+        raise ExplanationValidationError("Explanation model returned invalid structured output.") from cause
+    raise ExplanationProviderError("Explanation model invocation failed.") from cause
 
 
 _STOP_ID_PATTERN = re.compile(r"\b(?:node|way|relation)/\d+\b")
