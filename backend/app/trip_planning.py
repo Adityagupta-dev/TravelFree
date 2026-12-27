@@ -7,10 +7,13 @@ import math
 from time import perf_counter
 
 from app.fuel import (
+    SUPPORTED_FUEL_TYPES,
+    UNSUPPORTED_FUEL_WARNING,
     FuelResult,
     FuelStationCandidate,
     SequentialFuelPlan,
     calculate_fuel,
+    classify_fuel_compatibility,
     plan_fuel_stops,
 )
 from app.itinerary import (
@@ -109,10 +112,12 @@ def _coordinate_from_waypoint(route: dict, index: int) -> tuple[float, float] | 
 
 
 def _select_distributed_stations(
-    places: list[OSMPlace], projected_route, limit: int = MAX_FUEL_STATION_CANDIDATES
+    places: list[OSMPlace], projected_route, limit: int = MAX_FUEL_STATION_CANDIDATES,
+    *, fuel_type: str = "petrol",
 ) -> list[tuple[OSMPlace, float]]:
     """Return distinct fuel stations sampled across route progress."""
     by_id: dict[str, tuple[OSMPlace, float]] = {}
+    confirmed = set()
     fuel_candidate_count = sum(place.category == "fuel" for place in places)
     processed_count = 0
     started = perf_counter()
@@ -120,6 +125,11 @@ def _select_distributed_stations(
         for place in places:
             if place.category != "fuel" or place.stop_id in by_id:
                 continue
+            compatibility = classify_fuel_compatibility(place.tags, fuel_type)
+            if compatibility == "incompatible":
+                continue
+            if compatibility == "compatible":
+                confirmed.add(place.stop_id)
             processed_count += 1
             by_id[place.stop_id] = (place, route_progress_km(projected_route, place))
     finally:
@@ -136,9 +146,17 @@ def _select_distributed_stations(
     ordered = sorted(by_id.values(), key=lambda item: (item[1], item[0].stop_id))
     if len(ordered) <= limit:
         return ordered
-    # Evenly spaced indices include both route ends and cap the result at limit.
+    # Keep the original evenly spaced targets. Prefer a confirmed station
+    # within each target's region without losing coverage elsewhere.
     indices = [round(i * (len(ordered) - 1) / (limit - 1)) for i in range(limit)]
-    return [ordered[index] for index in indices]
+    edges = [0] + [(a + b) // 2 + 1 for a, b in zip(indices, indices[1:])] + [len(ordered)]
+    selected = []
+    for target, start, end in zip(indices, edges, edges[1:]):
+        index = min(range(start, end), key=lambda i: (
+            ordered[i][0].stop_id not in confirmed, abs(i - target), i,
+        ))
+        selected.append(ordered[index])
+    return selected
 
 
 def select_places_for_response(
@@ -362,8 +380,14 @@ async def _run_trip_planning(
             itinerary_warnings.append(
                 f"Itinerary detours could not be validated with OSRM Table: {exc}"
             )
+    vehicle = request.vehicle
+    fuel_type = vehicle.fuel_type.strip().casefold()
     with measure_stage("fuel_candidate_preparation"):
-        selected = _select_distributed_stations(corridor_places, projected_route)
+        selected = []
+        if fuel_type in SUPPORTED_FUEL_TYPES:
+            selected = _select_distributed_stations(
+                corridor_places, projected_route, fuel_type=fuel_type,
+            )
 
     measured: list[tuple[OSMPlace, float, int, float, float, float, float]] = []
     candidate_warnings: list[str] = []
@@ -484,17 +508,21 @@ async def _run_trip_planning(
                         continue
                     pairwise[(earlier_station.stop_id, later_station.stop_id)] = distance
 
-    vehicle = request.vehicle
     with measure_stage("fuel_planner_execution"), _timed_stage("fuel_planner_execution", osrm_requests=0):
-        fuel_plan = plan_fuel_stops(
-            current_fuel_l=vehicle.current_fuel_l,
-            tank_capacity_l=vehicle.tank_capacity_l,
-            mileage_kmpl=vehicle.mileage_kmpl,
-            reserve_fraction=request.preferences.reserve_fraction,
-            station_candidates=candidates,
-            destination_route_distance_km=route["distance_km"],
-            station_to_station_distances_km=pairwise,
-        )
+        if fuel_type in SUPPORTED_FUEL_TYPES:
+            fuel_plan = plan_fuel_stops(
+                fuel_type=fuel_type,
+                current_fuel_l=vehicle.current_fuel_l,
+                tank_capacity_l=vehicle.tank_capacity_l,
+                mileage_kmpl=vehicle.mileage_kmpl,
+                reserve_fraction=request.preferences.reserve_fraction,
+                station_candidates=candidates,
+                destination_route_distance_km=route["distance_km"],
+                station_to_station_distances_km=pairwise,
+            )
+        else:
+            # The response contract still requires the baseline litre fields below.
+            fuel_plan = SequentialFuelPlan((), (UNSUPPORTED_FUEL_WARNING,))
     with measure_stage("fuel_planner_execution"):
         fuel_calculation = calculate_fuel(
             distance_km=route["distance_km"],

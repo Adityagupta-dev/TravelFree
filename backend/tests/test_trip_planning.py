@@ -617,6 +617,67 @@ async def test_discovery_non_availability_errors_propagate(monkeypatch, error):
 
 
 @pytest.mark.asyncio
+async def test_diesel_filter_precedes_table_and_preserves_unknown_fallback(monkeypatch):
+    trip = request()
+    trip.vehicle.fuel_type = " DIESEL "
+    trip.vehicle.current_fuel_l = 25
+    places = [station(i, i / 12) for i in range(1, 12)]
+    places[0].tags["Fuel:Diesel"] = " NO "
+    places[-1].tags["fuel:diesel"] = "yes"
+    calls = []
+
+    async def measure(coordinates, sources, destinations):
+        calls.append(coordinates[1:-1])
+        return table_for_request(coordinates, sources, destinations)
+
+    await setup_mocks(monkeypatch, places, measure)
+    result = await trip_planning.plan_trip(trip)
+    assert calls == [[(p.longitude, p.latitude) for p in places[1:]]]
+    assert result.evaluated_station_ids == tuple(p.stop_id for p in places[1:])
+    assert result.fuel_plan.recommendations[0].station == places[-1]
+    assert not result.fuel_plan.warnings
+
+    places[-1].tags["fuel:diesel"] = "no"
+    fallback = await trip_planning.plan_trip(trip)
+    assert fallback.fuel_plan.recommendations[0].station in places[1:-1]
+    assert "Diesel availability" in fallback.fuel_plan.warnings[0]
+
+
+@pytest.mark.asyncio
+async def test_capped_sample_prefers_local_confirmed_station(monkeypatch):
+    places = [station(i, i / 31) for i in range(1, 31)]
+    places[1].tags["fuel:petrol"] = "yes"
+    await setup_mocks(monkeypatch, places)
+    result = await trip_planning.plan_trip(request())
+    assert len(set(result.evaluated_station_ids)) == 10
+    assert result.evaluated_station_ids[0] == "node/2"
+    assert result.evaluated_station_ids[-1] == "node/30"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fuel_type", [" CnG ", "electric", ""])
+async def test_unsupported_fuel_skips_fuel_table_and_planner(monkeypatch, fuel_type):
+    trip = request()
+    trip.vehicle.fuel_type = fuel_type
+    cafe = categorized_place(2, 0.5, "cafe")
+    calls = []
+
+    async def measure(coordinates, sources, destinations):
+        calls.append(coordinates[1:-1])
+        return table_for_request(coordinates, sources, destinations)
+
+    await setup_mocks(monkeypatch, [station(1, 0.2), cafe], measure)
+    monkeypatch.setattr(trip_planning, "plan_fuel_stops", lambda **kw: pytest.fail("fuel planner ran"))
+    result = await trip_planning.plan_trip(trip)
+    assert calls == [[(cafe.longitude, cafe.latitude)]]
+    assert result.route == ROUTE
+    assert [stop.stop_id for stop in result.itinerary.stops] == [cafe.stop_id]
+    assert result.evaluated_station_ids == ()
+    assert result.fuel_plan.recommendations == ()
+    assert "litre-based fuel analysis is unsupported and must not be relied upon" in result.fuel_plan.warnings[0]
+
+
+@pytest.mark.asyncio
 async def test_candidate_selection_is_capped_at_ten_and_distributed(monkeypatch):
     places = [station(index + 1, index / 29) for index in range(30)]
     await setup_mocks(monkeypatch, places)

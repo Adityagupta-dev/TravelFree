@@ -2,8 +2,32 @@
 
 from dataclasses import dataclass
 import math
+from typing import Literal
 
 from app.places import OSMPlace
+
+
+SUPPORTED_FUEL_TYPES = {"petrol", "diesel"}
+UNSUPPORTED_FUEL_WARNING = (
+    "Fuel recommendations are disabled for this fuel type. The litre-based "
+    "fuel analysis is unsupported and must not be relied upon."
+)
+FuelCompatibility = Literal["compatible", "incompatible", "unknown"]
+
+
+def classify_fuel_compatibility(tags: dict[str, str], fuel_type: str) -> FuelCompatibility:
+    """Use only direct OSM evidence for the selected fuel. Explicit no wins."""
+    fuel = fuel_type.strip().casefold()
+    if fuel not in SUPPORTED_FUEL_TYPES or not isinstance(tags, dict):
+        return "unknown"
+    values = {
+        value.strip().casefold() if isinstance(value, str) else ""
+        for key, value in tags.items()
+        if isinstance(key, str) and key.strip().casefold() == f"fuel:{fuel}"
+    }
+    if "no" in values:
+        return "incompatible"
+    return "compatible" if values == {"yes"} else "unknown"
 
 
 @dataclass(frozen=True)
@@ -173,6 +197,7 @@ def plan_fuel_stops(
     reserve_fraction: float,
     station_candidates: list[FuelStationCandidate],
     destination_route_distance_km: float,
+    fuel_type: str = "petrol",
     optional_refill_margin_km: float = 50,
     max_optional_detour_km: float = 10,
     station_to_station_distances_km: dict[tuple[str, str], float] | None = None,
@@ -183,6 +208,9 @@ def plan_fuel_stops(
     (from_stop_id, to_stop_id). They are required to evaluate legs after a
     previous station; origin-to-station distances are never reused for that.
     """
+    fuel_type = fuel_type.strip().casefold()
+    if fuel_type not in SUPPORTED_FUEL_TYPES:
+        return SequentialFuelPlan((), (UNSUPPORTED_FUEL_WARNING,))
     current_fuel = _finite_number("current_fuel_l", current_fuel_l)
     tank_capacity, mileage, reserve_fraction = _validated_station_inputs(
         tank_capacity_l=tank_capacity_l,
@@ -263,8 +291,20 @@ def plan_fuel_stops(
         )
         unique_candidates.setdefault(candidate.station.stop_id, normalized_candidate)
 
+    compatibility = {
+        stop_id: classify_fuel_compatibility(candidate.station.tags, fuel_type)
+        for stop_id, candidate in unique_candidates.items()
+    }
+
+    def availability_warning(candidate: FuelStationCandidate) -> str:
+        if compatibility[candidate.station.stop_id] == "unknown":
+            return (f"{fuel_type.capitalize()} availability at {candidate.station.stop_id} "
+                    "is unconfirmed. Verify before relying on this stop.")
+        return ""
+
     ordered = sorted(
-        (candidate for candidate in unique_candidates.values() if candidate.corridor_eligible),
+        (candidate for stop_id, candidate in unique_candidates.items()
+         if candidate.corridor_eligible and compatibility[stop_id] != "incompatible"),
         key=lambda candidate: (candidate.route_progress_km, candidate.station.stop_id),
     )
     destination_evaluation = evaluate_fuel_station(
@@ -277,10 +317,25 @@ def plan_fuel_stops(
     refill_assumption = "MVP assumption: refill to tank capacity."
 
     if destination_evaluation.reachable:
-        safe_range_km = max(
-            0.0,
-            current_fuel - tank_capacity * reserve_fraction,
-        ) * mileage
+        # Headroom is the distance available from arrival fuel above reserve.
+        # Only suggest a refill if it restores the configured destination
+        # margin that the direct trip would otherwise fall short of.
+        def headroom_km(result: FuelStationEvaluation | RefillSimulationResult) -> float:
+            return (result.fuel_on_arrival_l - result.reserve_fuel_l) * mileage
+
+        if headroom_km(destination_evaluation) >= margin:
+            return SequentialFuelPlan((), ())
+
+        def restores_margin(candidate: FuelStationCandidate) -> bool:
+            after = simulate_full_refill(
+                tank_capacity_l=tank_capacity,
+                mileage_kmpl=mileage,
+                reserve_fraction=reserve_fraction,
+                next_leg_distance_km=candidate.station_to_destination_driving_distance_km,
+            )
+            return after.reachable and headroom_km(after) >= margin
+
+        safe_range_km = (current_fuel - destination_evaluation.reserve_fuel_l) * mileage
         trigger_station = next(
             (
                 candidate
@@ -313,11 +368,13 @@ def plan_fuel_stops(
                         candidate.origin_to_station_driving_distance_km
                     ),
                 ).reachable
+                and restores_margin(candidate)
             ]
             if earlier_candidates:
                 early_station = min(
                     earlier_candidates,
                     key=lambda candidate: (
+                        compatibility[candidate.station.stop_id] == "unknown",
                         candidate.detour_duration_seconds,
                         candidate.detour_distance_km,
                         candidate.route_progress_km,
@@ -331,6 +388,7 @@ def plan_fuel_stops(
                     reserve_fraction=reserve_fraction,
                     distance_to_station_km=early_station.origin_to_station_driving_distance_km,
                 )
+                warning = availability_warning(early_station)
                 return SequentialFuelPlan(
                     recommendations=(FuelStopRecommendation(
                         station=early_station.station,
@@ -349,9 +407,11 @@ def plan_fuel_stops(
                             "preserving reserve and its reported detour difference of "
                             f"{early_station.detour_distance_km:.2f} km is within the "
                             f"{max_optional_detour:g} km optional detour limit."
-                        ),
+                            f" A full refill restores at least {margin:g} km of headroom "
+                            "above reserve at the destination."
+                        ) + (f" {warning}" if warning else ""),
                     ),),
-                    warnings=(),
+                    warnings=(warning,) if warning else (),
                 )
         return SequentialFuelPlan(recommendations=(), warnings=())
 
@@ -410,6 +470,7 @@ def plan_fuel_stops(
         candidate, arrival, post_refill = min(
             selection_pool,
             key=lambda item: (
+                compatibility[item[0].station.stop_id] == "unknown",
                 item[0].detour_distance_km,
                 item[0].detour_duration_seconds,
                 item[0].station.stop_id,
@@ -423,6 +484,10 @@ def plan_fuel_stops(
             else "Required first refuel: the destination remains beyond safe range "
             "after a full refill; another measured station-to-station leg is needed."
         )
+        warning = availability_warning(candidate)
+        if warning:
+            warnings.append(warning)
+            reason += f" {warning}"
         recommendations.append(FuelStopRecommendation(
             station=candidate.station,
             stop_kind="required",

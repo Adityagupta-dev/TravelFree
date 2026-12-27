@@ -3,6 +3,7 @@ import pytest
 from app.fuel import (
     FuelStationCandidate,
     calculate_fuel,
+    classify_fuel_compatibility,
     evaluate_fuel_station,
     plan_fuel_stops,
     simulate_full_refill,
@@ -237,7 +238,7 @@ def make_station(stop_id: str, longitude: float = 73.0) -> OSMPlace:
         category="fuel",
         latitude=19.0,
         longitude=longitude,
-        tags={"amenity": "fuel", "name": f"Fuel {osm_id}"},
+        tags={"amenity": "fuel", "name": f"Fuel {osm_id}", "fuel:petrol": "yes"},
     )
 
 
@@ -260,6 +261,60 @@ def make_candidate(
         detour_duration_seconds=detour_seconds,
         corridor_eligible=eligible,
     )
+
+
+@pytest.mark.parametrize("fuel,tags,expected", [
+    ("petrol", {"fuel:petrol": "yes"}, "compatible"),
+    (" Diesel ", {" FUEL:Diesel ": " YES "}, "compatible"),
+    ("diesel", {"fuel:diesel": "No"}, "incompatible"),
+    ("petrol", {"fuel:petrol": "yes", "Fuel:Petrol": " NO "}, "incompatible"),
+    ("petrol", {"fuel:diesel": "yes", "fuel:octane_91": "no"}, "unknown"),
+    ("diesel", {}, "unknown"),
+    ("diesel", {"fuel:diesel": None}, "unknown"),
+    ("diesel", {"fuel:diesel": "maybe"}, "unknown"),
+    ("diesel", {"fuel:diesel": "yes", "FUEL:DIESEL": ""}, "unknown"),
+])
+def test_fuel_compatibility(fuel, tags, expected):
+    original = tags.copy()
+    assert classify_fuel_compatibility(tags, fuel) == expected
+    assert tags == original
+
+
+def test_required_fuel_preference_and_unknown_fallback():
+    unknown = make_candidate("node/1", progress=10, origin_distance=10, destination_distance=90)
+    compatible = make_candidate("node/2", progress=20, origin_distance=20,
+                                destination_distance=85, detour_distance=5)
+    compatible.station.tags["fuel:diesel"] = "yes"
+    incompatible = make_candidate("node/3", progress=5, origin_distance=5,
+                                  destination_distance=95, detour_distance=0)
+    incompatible.station.tags["fuel:diesel"] = "no"
+
+    def plan(candidates):
+        return plan_fuel_stops(
+            current_fuel_l=10, tank_capacity_l=40, mileage_kmpl=10, reserve_fraction=0.15,
+            station_candidates=candidates, destination_route_distance_km=100, fuel_type="diesel",
+        )
+
+    confirmed = plan([unknown, incompatible, compatible])
+    assert confirmed.recommendations[0].station == compatible.station
+    assert not confirmed.warnings
+    assert not plan([incompatible]).recommendations
+    fallback = plan([incompatible, unknown])
+    assert fallback.recommendations[0].station == unknown.station
+    assert "Diesel availability at node/1 is unconfirmed" in fallback.warnings[0]
+    assert fallback.warnings[0] in fallback.recommendations[0].reason
+
+
+@pytest.mark.parametrize("fuel_type", [" CNG ", "hydrogen", ""])
+def test_unsupported_fuel_disables_planning(fuel_type):
+    plan = plan_fuel_stops(
+        current_fuel_l=10, tank_capacity_l=40, mileage_kmpl=10, reserve_fraction=0.15,
+        station_candidates=[make_candidate("node/1", progress=10, origin_distance=10,
+                                           destination_distance=90)],
+        destination_route_distance_km=100, fuel_type=fuel_type,
+    )
+    assert not plan.recommendations
+    assert "must not be relied upon" in plan.warnings[0]
 
 
 def test_required_stop_prefers_lower_detour_over_first_feasible_station():
@@ -362,6 +417,63 @@ def test_planner_does_not_recommend_unnecessary_required_stops():
 
     assert plan.recommendations == ()
     assert plan.warnings == ()
+
+
+def _optional_plan(early, later, distance=169):
+    return plan_fuel_stops(
+        current_fuel_l=20, tank_capacity_l=20, mileage_kmpl=10, reserve_fraction=0.15,
+        station_candidates=[early, later], destination_route_distance_km=distance,
+    )
+
+
+def test_optional_refill_rejects_audit_reserve_violation():
+    # Direct arrival leaves 3.1 L. Even after filling at node/1, arrival
+    # would leave only 2.8 L against the 3 L reserve.
+    early = make_candidate("node/1", progress=1, origin_distance=1,
+                           destination_distance=172, detour_distance=4)
+    later = make_candidate("node/2", progress=160, origin_distance=160,
+                           destination_distance=9, detour_distance=0)
+    assert _optional_plan(early, later).recommendations == ()
+
+
+@pytest.mark.parametrize("remaining,expected", [(170, False), (121, False), (120, True)])
+def test_optional_refill_must_restore_destination_margin(remaining, expected):
+    early = make_candidate("node/1", progress=60, origin_distance=179 - remaining,
+                           destination_distance=remaining, detour_distance=10)
+    later = make_candidate("node/2", progress=160, origin_distance=160,
+                           destination_distance=9, detour_distance=0)
+    assert bool(_optional_plan(early, later).recommendations) is expected
+
+
+def test_no_optional_stop_when_direct_destination_already_has_margin():
+    early = make_candidate("node/1", progress=60, origin_distance=60, destination_distance=60)
+    later = make_candidate("node/2", progress=115, origin_distance=125, destination_distance=5)
+    assert not _optional_plan(early, later, distance=120).recommendations
+
+
+def test_incompatible_later_station_cannot_trigger_optional_early_refill():
+    # Refilling early raises destination headroom from 1 km to 60 km.
+    early = make_candidate("node/1", progress=60, origin_distance=60, destination_distance=110)
+    later = make_candidate("node/2", progress=160, origin_distance=160,
+                           destination_distance=9, detour_distance=0)
+    (stop,) = _optional_plan(early, later).recommendations
+    assert stop.station == early.station and stop.stop_kind == "optional"
+
+    later.station.tags["fuel:petrol"] = "no"
+    assert _optional_plan(early, later).recommendations == ()
+
+
+def test_optional_refill_checks_compatibility_of_both_stations():
+    early = make_candidate("node/1", progress=60, origin_distance=60, destination_distance=110)
+    later = make_candidate("node/2", progress=160, origin_distance=160, destination_distance=9)
+    early.station.tags["fuel:petrol"] = "no"
+    assert not _optional_plan(early, later).recommendations
+    del early.station.tags["fuel:petrol"]
+    plan = _optional_plan(early, later)
+    assert "unconfirmed" in plan.recommendations[0].reason
+    assert plan.warnings[0] in plan.recommendations[0].reason
+    later.station.tags["fuel:petrol"] = "no"
+    assert not _optional_plan(early, later).recommendations
 
 
 def test_planner_recommends_optional_early_refill_for_low_later_headroom():
