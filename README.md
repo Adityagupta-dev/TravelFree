@@ -80,9 +80,23 @@ Set-Location backend
 ..\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-Use the path to a database that you have built and verified locally. Database files and source extracts are intentionally not included. The application reads the backend environment variables during discovery; it does not automatically load `.env` files. The API health check is `GET http://127.0.0.1:8000/api/health`.
+Use the path to a database that you have built and verified locally. Database files and source extracts are intentionally not included. The backend loads the repository-root `.env` on package import. Existing operating-system environment variables take precedence. The API health check is `GET http://127.0.0.1:8000/api/health`.
 
 The local database is the preferred provider. Fallback is disabled by default. Set `TRAVELFREE_OVERPASS_FALLBACK` to `true` only when a live Overpass request is desired if local discovery is unavailable. Public services can be slow or unavailable, and their usage policies apply.
+
+### Wikidata adapter configuration
+
+Before deploying the standalone Wikidata adapter, set
+`TRAVELFREE_WIKIDATA_USER_AGENT` to a descriptive application identifier
+including a real contact URL or email maintained by the project. The adapter
+requires this setting unless a User-Agent is supplied explicitly. Do not use
+an example contact in deployment. The adapter is not yet connected to trip
+planning or the enrichment cache.
+
+The default 12-second budget covers network attempts and retry waits.
+Synchronous JSON decoding and parsing are outside that deadline. User-Agent
+validation checks identifier and contact syntax. The deployer must verify
+that the contact is real and maintained by the project.
 
 ### Frontend
 
