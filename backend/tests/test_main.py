@@ -756,18 +756,28 @@ async def test_trip_latency_cold_warm_and_timeout(monkeypatch, client, enrichmen
     assert len(calls) == 3
 
 
+def _wrapped_google_error(cause):
+    error = GoogleGenerativeAIError("private details")
+    error.__cause__ = cause
+    return error
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error,outcome", [
-    (None, "deadline_timeout"),
-    (httpx2.ReadTimeout("private details"), "provider_timeout"),
-    (httpx.ConnectTimeout("private details"), "provider_timeout"),
-    (GoogleTimeoutError("private details"), "provider_timeout"),
-    (httpx2.ConnectError("private details"), "provider_error"),
-    (GoogleAPIError(503, {"message": "private details"}), "provider_error"),
-    (ServerError(500, {"message": "private details"}), "provider_error"),
-    (OutputParserException("private details"), "validation_error"),
+@pytest.mark.parametrize("error,outcome,status", [
+    (None, "deadline_timeout", None),
+    (httpx2.ReadTimeout("private details"), "provider_timeout", None),
+    (httpx.ConnectTimeout("private details"), "provider_timeout", None),
+    (GoogleTimeoutError("private details"), "provider_timeout", None),
+    (httpx2.ConnectError("private details"), "provider_error", None),
+    (GoogleAPIError(503, {"message": "private details"}), "provider_error", 503),
+    (GoogleAPIError(529, {}), "provider_error", 529),
+    (ServerError(500, {"message": "private details"}), "provider_error", 500),
+    (_wrapped_google_error(ServerError(504, {})), "provider_error", 504),
+    (_wrapped_google_error(_wrapped_google_error(ServerError(504, {}))), "provider_error", None),
+    (OutputParserException("private details"), "validation_error", None),
+    *((GoogleAPIError(code, {}), "provider_error", None) for code in (None, True, "503", 399, 600)),
 ])
-async def test_model_failure_outcome_preserves_entire_plan(monkeypatch, client, caplog, error, outcome):
+async def test_model_failure_outcome_preserves_entire_plan(monkeypatch, client, caplog, error, outcome, status):
     monkeypatch.setattr(latency.logger, "handlers", [caplog.handler])
     monkeypatch.setattr(latency.logger, "propagate", False)
     monkeypatch.setattr(main, "run_trip_planning", lambda request: _return(result()))
@@ -794,6 +804,10 @@ async def test_model_failure_outcome_preserves_entire_plan(monkeypatch, client, 
     (invocation,) = [e for e in events if e["stage"] == "trip.ai.graph.model"]
     assert invocation["request_id"] == events[-1]["request_id"]
     assert invocation["outcome"] == outcome
+    if status is None:
+        assert "provider_http_status" not in invocation
+    else:
+        assert invocation["provider_http_status"] == status
     assert invocation["deadline_seconds"] == (0.01 if error is None else 20.0)
     assert invocation["provider_timeout_seconds"] == 15.0
     assert "private details" not in caplog.text

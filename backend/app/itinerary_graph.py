@@ -217,6 +217,11 @@ async def generate_explanation(
         # Preserve the original error type in the timing event before translating
         # to the graph's fallback exceptions. Never log the provider message.
         timing["error_type"] = type(cause).__name__
+        api_error = cause if isinstance(cause, APIError) else cause.__cause__
+        if isinstance(api_error, APIError):
+            code = getattr(api_error, "code", None)
+            if isinstance(code, int) and not isinstance(code, bool) and 400 <= code <= 599:
+                timing["provider_http_status"] = code
 
     if isinstance(cause, (ValidationError, OutputParserException)):
         raise ExplanationValidationError("Explanation model returned invalid structured output.") from cause
