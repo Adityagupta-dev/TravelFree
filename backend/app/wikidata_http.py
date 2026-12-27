@@ -20,6 +20,7 @@ from pydantic import TypeAdapter, ValidationError
 from app.config import validate_wikidata_user_agent, wikidata_user_agent
 from app.enrichment import PlaceEnrichment, WikidataId
 from app.places import OSMPlace
+from app.latency import count, timed
 from app.wikidata_provider import MalformedWikidataIdentity, parse_wikidata_response
 
 ENDPOINT = "https://www.wikidata.org/w/api.php"
@@ -98,11 +99,15 @@ class WikidataHttpAdapter:
             timeout = min(self.request_timeout, remaining)
             retry_delay = None
             try:
-                response = await asyncio.wait_for(
-                    self.client.get(ENDPOINT, params=params, headers={"User-Agent": self.user_agent},
-                                    timeout=timeout, follow_redirects=False),
-                    timeout=timeout,
-                )
+                count("http_attempts")
+                with timed("trip.ai.batch.fetch.http", attempt=attempt + 1,
+                           timeout_seconds=timeout) as timing:
+                    response = await asyncio.wait_for(
+                        self.client.get(ENDPOINT, params=params, headers={"User-Agent": self.user_agent},
+                                        timeout=timeout, follow_redirects=False),
+                        timeout=timeout,
+                    )
+                    timing["status"] = response.status_code
             except (httpx.TimeoutException, TimeoutError):
                 last_error = WikidataProviderError("timeout")
             except httpx.DecodingError:
@@ -162,6 +167,8 @@ class WikidataHttpAdapter:
             remaining = deadline - self.monotonic()
             if delay >= remaining:
                 break
-            await self.sleep(delay)
+            with timed("trip.ai.batch.fetch.retry_wait", after_attempt=attempt + 1,
+                       reason=last_error.kind, planned_seconds=delay):
+                await self.sleep(delay)
         raise WikidataProviderError("budget_exhausted", last_kind=last_error.kind if last_error else None,
                                     status_code=last_error.status_code if last_error else None)

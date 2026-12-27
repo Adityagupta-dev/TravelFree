@@ -10,6 +10,7 @@ import pytest_asyncio
 from langchain_google_genai.chat_models import GoogleGenerativeAIError
 
 from app import main, place_discovery, places as places_service, trip_planning
+from app import latency
 from app.fuel import FuelResult, FuelStopRecommendation, SequentialFuelPlan
 from app.places import (
     OSMPlace,
@@ -700,6 +701,53 @@ async def test_selected_enrichment_reaches_graph_without_changing_plan(
     ]
     assert response.json()["route"]["distance_km"] == planned.route["distance_km"]
     assert response.json()["ai_explanation"] is not None
+
+
+@pytest.mark.asyncio
+async def test_trip_latency_cold_warm_and_timeout(monkeypatch, client, enrichment_env, caplog):
+    monkeypatch.setattr(latency.logger, "handlers", [caplog.handler])
+    monkeypatch.setattr(latency.logger, "propagate", False)
+    calls = []
+
+    def handle(request):
+        qid = request.url.params["ids"]
+        calls.append(qid)
+        return httpx.Response(200, json={"entities": {qid: {"id": qid, "missing": ""}}})
+
+    install_enrichment_transport(monkeypatch, enrichment_plan(), handle)
+    model = CapturingExplanation()
+    monkeypatch.setattr(main, "get_explanation_model", lambda: model)
+    ids = set()
+    for cold in (True, False):
+        caplog.clear()
+        if not cold:
+            model.error = TimeoutError("private details")
+        response = await client.post("/api/trip/plan", json=request_body())
+        assert response.status_code == 200
+        assert (response.json()["ai_explanation"] is not None) == cold
+        events = [json.loads(r.getMessage()) for r in caplog.records if r.name == "app.latency"]
+        total = events[-1]
+        assert total["stage"] == "trip" and total["status"] == 200
+        assert total["request_id"] and total["request_id"] not in ids
+        ids.add(total["request_id"])
+        assert all(e["request_id"] == total["request_id"] for e in events)
+        assert all(0 <= e["inclusive_seconds"] <= total["inclusive_seconds"] for e in events)
+        assert total["eligible_stops"] == 3
+        assert total["cache_hits"] == (0 if cold else 3)
+        assert total["cache_misses"] == total["http_attempts"] == (3 if cold else 0)
+        stages = Counter(e["stage"] for e in events)
+        for stage in ("trip.ai", "trip.ai.model_setup", "trip.ai.client_setup",
+                      "trip.ai.client_close", "trip.ai.batch", "trip.ai.batch.cache_init",
+                      "trip.ai.graph", "trip.ai.graph.model"):
+            assert stages[stage] == 1
+        assert stages["trip.ai.batch.cache_read"] == 3
+        assert stages["trip.ai.batch.cache_write"] == stages["trip.ai.batch.fetch.http"] == (3 if cold else 0)
+        if not cold:
+            invocation = next(e for e in events if e["stage"] == "trip.ai.graph.model")
+            assert invocation["error_type"] == "TimeoutError"
+        for sensitive in ("private details", "Trip context JSON", "test-key", "test@example.org"):
+            assert sensitive not in json.dumps(events)
+    assert len(calls) == 3
 
 
 @pytest.mark.asyncio

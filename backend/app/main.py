@@ -1,6 +1,7 @@
 import logging
 import json
-from contextlib import nullcontext
+import sys
+from contextlib import ExitStack, nullcontext
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -10,6 +11,7 @@ from pydantic import ValidationError
 from app.places import OSMPlace, OverpassMalformedResponseError, OverpassUnavailableError
 from app.place_enrichment_service import _has_wikidata_reference, enrich_selected_places
 from app.performance import TIMING_HEADER, collect_stage_timings, measure_stage
+from app.latency import TripLatencyMiddleware, count, timed
 from app.itinerary_graph import (
     ExplanationProviderError,
     ExplanationValidationError,
@@ -60,7 +62,7 @@ app.add_middleware(
     allow_headers=["Content-Type"],
     allow_credentials=False,
 )
-
+app.add_middleware(TripLatencyMiddleware)
 
 @app.get("/api/health")
 async def health():
@@ -74,7 +76,9 @@ async def plan_trip(request: TripPlanRequest, http_request: Request, response: R
         result = await _plan_trip(request)
         with measure_stage("response_construction"):
             payload = _build_trip_response(result)
-        payload = await _add_optional_ai_explanation(request, payload, result.places)
+        with timed("trip.ai") as timing:
+            payload = await _add_optional_ai_explanation(request, payload, result.places)
+            timing["has_explanation"] = payload.ai_explanation is not None
     if collect:
         response.headers[TIMING_HEADER] = json.dumps(
             {stage: round(seconds, 6) for stage, seconds in timings.items()},
@@ -93,7 +97,8 @@ async def _add_optional_ai_explanation(
         return response_payload
 
     try:
-        model = get_explanation_model()
+        with timed("trip.ai.model_setup"):
+            model = get_explanation_model()
     except ExplanationProviderError as exc:
         logger.warning("Optional AI setup failed; deterministic response retained (%s).", type(exc).__name__)
         return response_payload
@@ -111,17 +116,28 @@ async def _add_optional_ai_explanation(
             selected.append(place)
             seen.add(stop.stop_id)
 
+    count("eligible_stops", len(selected))
     enrichments = {}
     if selected:
         # This batch owns the client. The service initializes the cache and
         # leaves the client open for its caller to close.
         try:
-            client = AsyncClient()
+            with timed("trip.ai.client_setup"):
+                client = AsyncClient()
         except OSError as exc:
             logger.warning("Wikidata client initialization failed (%s).", type(exc).__name__)
         else:
-            async with client:
-                enrichments = await enrich_selected_places(selected, client)
+            with ExitStack() as timers:
+                async with client:
+                    try:
+                        with timed("trip.ai.batch") as batch:
+                            enrichments = await enrich_selected_places(selected, client)
+                            batch["unavailable"] = sum(
+                                record.status == "unavailable" for record in enrichments.values()
+                            )
+                    finally:
+                        # Start immediately before __aexit__, including on cancellation.
+                        timers.enter_context(timed("trip.ai.client_close", pending_error=sys.exc_info()[1]))
 
     context = TripExplanationContext(
         origin=request.origin,
@@ -138,7 +154,8 @@ async def _add_optional_ai_explanation(
     )
     graph = build_itinerary_explanation_graph(model)
     try:
-        state = await graph.ainvoke({"context": context})
+        with timed("trip.ai.graph"):
+            state = await graph.ainvoke({"context": context})
         try:
             explanation = TripExplanationResult.model_validate(state["result"])
         except ValidationError as exc:

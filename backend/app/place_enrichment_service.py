@@ -18,6 +18,7 @@ from app.enrichment import PlaceEnrichment, WikidataId
 from app.config import wikidata_user_agent
 from app.enrichment_cache import EnrichmentCache, _storage_failure, fingerprint_place
 from app.places import OSMPlace
+from app.latency import count, timed
 from app.wikidata_http import WikidataHttpAdapter, WikidataProviderError
 
 logger = logging.getLogger(__name__)
@@ -58,10 +59,12 @@ async def enrich_selected_places(
         return {}
 
     try:
-        if cache is None:
-            cache = EnrichmentCache()
-        if not await asyncio.to_thread(cache.initialize):
-            cache = None
+        with timed("trip.ai.batch.cache_init") as timing:
+            if cache is None:
+                cache = EnrichmentCache()
+            timing["available"] = await asyncio.to_thread(cache.initialize)
+            if not timing["available"]:
+                cache = None
     except (OSError, sqlite3.Error) as exc:
         if isinstance(exc, sqlite3.Error) and not _storage_failure(exc):
             raise
@@ -75,9 +78,11 @@ async def enrich_selected_places(
         fingerprint = fingerprint_place(place)
         if cache is not None:
             try:
-                lookup = await asyncio.to_thread(
-                    cache.lookup, "wikidata", place.stop_id, fingerprint, now=_now(),
-                )
+                with timed("trip.ai.batch.cache_read") as timing:
+                    lookup = await asyncio.to_thread(
+                        cache.lookup, "wikidata", place.stop_id, fingerprint, now=_now(),
+                    )
+                    timing["state"] = lookup.state
             except (OSError, sqlite3.Error) as exc:
                 if isinstance(exc, sqlite3.Error) and not _storage_failure(exc):
                     raise
@@ -88,7 +93,11 @@ async def enrich_selected_places(
                 if (record.stop_id == place.stop_id and
                         (record.status != "matched" or record.entity_id == place.tags["wikidata"])):
                     results[place.stop_id] = record
+                    count("cache_hits")
                     continue
+            count("cache_misses")
+        else:
+            count("cache_bypasses")
 
         if adapter is None:
             if not configuration_unavailable:
@@ -103,7 +112,13 @@ async def enrich_selected_places(
                 results[place.stop_id] = PlaceEnrichment(stop_id=place.stop_id, status="unavailable")
                 continue
         try:
-            record = await adapter.fetch(place)
+            with timed("trip.ai.batch.fetch") as timing:
+                try:
+                    record = await adapter.fetch(place)
+                except WikidataProviderError as exc:
+                    timing.update(kind=exc.kind, last_kind=exc.last_kind)
+                    raise
+                timing["status"] = record.status
         except WikidataProviderError as exc:
             logger.warning("Wikidata enrichment unavailable (%s)", exc.kind)
             results[place.stop_id] = PlaceEnrichment(stop_id=place.stop_id, status="unavailable")
@@ -112,10 +127,11 @@ async def enrich_selected_places(
         results[place.stop_id] = record
         if cache is not None and record.status != "unavailable":
             try:
-                await asyncio.to_thread(
-                    cache.store, "wikidata", place.stop_id, fingerprint, record,
-                    fetched_at=_now(), definitive=True,
-                )
+                with timed("trip.ai.batch.cache_write") as timing:
+                    timing["written"] = await asyncio.to_thread(
+                        cache.store, "wikidata", place.stop_id, fingerprint, record,
+                        fetched_at=_now(), definitive=True,
+                    )
             except (OSError, sqlite3.Error) as exc:
                 if isinstance(exc, sqlite3.Error) and not _storage_failure(exc):
                     raise

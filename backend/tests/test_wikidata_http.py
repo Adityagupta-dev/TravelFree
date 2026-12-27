@@ -1,5 +1,6 @@
 from dataclasses import replace
 import asyncio
+import json
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 
@@ -7,6 +8,7 @@ import httpx
 import pytest
 
 from app.places import OSMPlace
+from app import latency
 from app.wikidata_http import ENDPOINT, WikidataHttpAdapter, WikidataProviderError
 
 NOW = datetime(2026, 12, 27, 12, tzinfo=timezone.utc)
@@ -122,7 +124,10 @@ async def test_retry_after_http_date_and_budget(place):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["timeout", "connection"])
-async def test_transport_failures_bounded(place, failure):
+async def test_transport_failures_bounded(place, failure, monkeypatch, caplog):
+    monkeypatch.setattr(latency.logger, "handlers", [caplog.handler])
+    monkeypatch.setattr(latency.logger, "propagate", False)
+    caplog.set_level("INFO", logger="app.latency")
     clock, calls = Clock(), []
     def handle(request):
         calls.append(request)
@@ -134,6 +139,13 @@ async def test_transport_failures_bounded(place, failure):
             await adapter(client, clock).fetch(place)
     assert error.value.kind == "attempts_exhausted" and error.value.last_kind == failure
     assert len(calls) == 3 and clock.sleeps == [0.25, 0.5]
+    events = [json.loads(r.getMessage()) for r in caplog.records if r.name == "app.latency"]
+    attempts = [e for e in events if e["stage"] == "trip.ai.batch.fetch.http"]
+    waits = [e for e in events if e["stage"] == "trip.ai.batch.fetch.retry_wait"]
+    assert [e["attempt"] for e in attempts] == [1, 2, 3]
+    assert [e["planned_seconds"] for e in waits] == clock.sleeps
+    assert all(e["reason"] == failure for e in waits)
+    assert AGENT not in json.dumps(events)
 
 
 @pytest.mark.asyncio

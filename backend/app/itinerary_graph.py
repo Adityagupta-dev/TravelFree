@@ -12,6 +12,7 @@ from langchain_google_genai.chat_models import GoogleGenerativeAIError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from app.enrichment import PlaceEnrichment
+from app.latency import timed
 
 from app.schemas import (
     FuelStopResult,
@@ -187,7 +188,8 @@ async def generate_explanation(
         )
     prompt += f"Trip context JSON:\n{context_json}"
     try:
-        response = await model.ainvoke(prompt)
+        with timed("trip.ai.graph.model"):
+            response = await model.ainvoke(prompt)
     except ValidationError as exc:
         # Structured-output parsers use Pydantic validation for malformed output.
         raise ExplanationValidationError(
