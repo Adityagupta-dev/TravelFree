@@ -190,6 +190,7 @@ export default function TripPlannerForm() {
               />
               <ItineraryPanel
                 itinerary={trip.itinerary}
+                aiExplanation={trip.ai_explanation}
                 selectedStopId={selectedPlaceId}
                 onSelectStop={selectItineraryStop}
               />

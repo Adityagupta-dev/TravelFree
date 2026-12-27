@@ -91,11 +91,23 @@ export interface Itinerary {
   stops: ItineraryStop[]
 }
 
+export interface StopExplanation {
+  stop_id: string
+  explanation: string
+}
+
+export interface TripExplanationResult {
+  summary: string
+  stop_explanations: StopExplanation[]
+  referenced_stop_ids: string[]
+}
+
 export interface TripPlanResponse {
   places_discovery_status: PlacesDiscoveryStatus
   route: RouteResult
   fuel_analysis: FuelAnalysis
   places: PlaceResult[]
   itinerary: Itinerary
+  ai_explanation?: TripExplanationResult | null
   warnings: string[]
 }

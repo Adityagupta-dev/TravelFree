@@ -1,8 +1,9 @@
-import type { Itinerary } from '../types/api'
+import type { Itinerary, TripExplanationResult } from '../types/api'
 import { placeCategoryLabels } from './placeCategories'
 
 interface ItineraryPanelProps {
   itinerary: Itinerary
+  aiExplanation?: TripExplanationResult | null
   selectedStopId: string | null
   onSelectStop: (stopId: string) => void
 }
@@ -15,11 +16,16 @@ function formatMinutes(seconds: number): string {
 
 export default function ItineraryPanel({
   itinerary,
+  aiExplanation,
   selectedStopId,
   onSelectStop,
 }: ItineraryPanelProps) {
   const stops = [...itinerary.stops].sort(
     (first, second) => first.sequence - second.sequence || first.stop_id.localeCompare(second.stop_id),
+  )
+  const aiSummary = aiExplanation?.summary?.trim()
+  const explanations = new Map(
+    (aiExplanation?.stop_explanations ?? []).map((item) => [item.stop_id, item.explanation.trim()]),
   )
 
   return (
@@ -33,6 +39,12 @@ export default function ItineraryPanel({
       <p className="mt-1 text-sm text-[#50655e]">
         {itinerary.summary.trim() || 'No non-fuel itinerary stops are available.'}
       </p>
+      {aiSummary && (
+        <section aria-label="AI trip summary" className="mt-3 rounded-lg border border-[#cbd5c9] bg-[#f8f7f1] px-3 py-3">
+          <h3 className="text-sm font-semibold text-[#193b36]">AI trip summary</h3>
+          <p className="mt-1 text-sm text-[#50655e]">{aiSummary}</p>
+        </section>
+      )}
       <p className="mt-2 text-xs text-[#50655e]">
         Each stop’s detour is measured independently. The combined detour for this multi-stop itinerary has not been evaluated.
       </p>
@@ -80,6 +92,12 @@ export default function ItineraryPanel({
                       : 'Unavailable'}
                   </span>
                 </span>
+                {explanations.get(stop.stop_id) && (
+                  <span className="mt-3 block rounded-lg border border-[#d9dfd4] bg-[#f6f5ef] px-3 py-2 text-sm text-[#50655e]">
+                    <span className="block font-semibold text-[#193b36]">AI explanation</span>
+                    <span className="mt-1 block">{explanations.get(stop.stop_id)}</span>
+                  </span>
+                )}
               </button>
             </li>
           ))}
