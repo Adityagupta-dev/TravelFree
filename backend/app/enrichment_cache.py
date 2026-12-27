@@ -23,7 +23,7 @@ from app.schemas import PlaceCategory
 logger = logging.getLogger(__name__)
 DATABASE_VERSION = 1
 PAYLOAD_VERSION = 1
-MATCHING_POLICY_VERSION = "1"
+MATCHING_POLICY_VERSION = "2"
 POSITIVE_TTL = timedelta(days=7)
 NEGATIVE_TTL = timedelta(hours=24)
 SQLITE_TIMEOUT = 2.0

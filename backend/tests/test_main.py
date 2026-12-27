@@ -1,4 +1,5 @@
 from collections import Counter
+import asyncio
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -567,3 +568,223 @@ async def test_cors_rejects_unknown_origin(client):
 
 async def _return(value):
     return value
+
+
+def enrichment_plan():
+    places = tuple(
+        replace(place(i, i / 10, "historical_attraction"), tags={"wikidata": f"Q{100 + i}"})
+        for i in (1, 2, 3, 4)
+    )
+    stops = [
+        ItineraryStop(
+            stop_id=p.stop_id, name=p.name, category=p.category,
+            latitude=p.latitude, longitude=p.longitude, sequence=index,
+            route_progress_km=index * 50,
+        )
+        for index, p in enumerate(places[:3], 1)
+    ]
+    return replace(result(places=places), itinerary=ItineraryResult(stops=stops))
+
+
+@pytest.fixture
+def enrichment_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRAVELFREE_LLM_ENABLED", "true")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("TRAVELFREE_WIKIDATA_USER_AGENT", "TravelFree/0.1 (test@example.org)")
+    monkeypatch.setenv("TRAVELFREE_ENRICHMENT_CACHE", str(tmp_path / "enrichment.sqlite3"))
+    monkeypatch.delenv("TRAVELFREE_OSM_DATABASE", raising=False)
+
+
+class CapturingExplanation:
+    def __init__(self, error=None):
+        self.prompts = []
+        self.error = error
+
+    async def ainvoke(self, prompt):
+        self.prompts.append(prompt)
+        if self.error:
+            raise self.error
+        return {"summary": "The itinerary includes historical stops."}
+
+
+def install_enrichment_transport(monkeypatch, planned, handler):
+    clients = []
+
+    def make_client():
+        instance = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        clients.append(instance)
+        return instance
+
+    monkeypatch.setattr(main, "AsyncClient", make_client)
+    monkeypatch.setattr(main, "run_trip_planning", lambda request: _return(planned))
+    return clients
+
+
+@pytest.mark.asyncio
+async def test_disabled_ai_never_enriches(monkeypatch, client):
+    monkeypatch.setattr(main, "run_trip_planning", lambda request: _return(enrichment_plan()))
+    monkeypatch.setattr(main, "AsyncClient", lambda: pytest.fail("HTTP client created"))
+    monkeypatch.setattr(main, "enrich_selected_places", lambda *a: pytest.fail("enrichment called"))
+    response = await client.post("/api/trip/plan", json=request_body())
+    assert response.status_code == 200 and response.json()["ai_explanation"] is None
+
+
+@pytest.mark.asyncio
+async def test_unavailable_gemini_setup_skips_enrichment(monkeypatch, client, enrichment_env):
+    monkeypatch.setattr(main, "run_trip_planning", lambda request: _return(enrichment_plan()))
+    monkeypatch.setattr(main, "AsyncClient", lambda: pytest.fail("HTTP client created"))
+
+    def unavailable():
+        raise ExplanationProviderError("setup failed")
+
+    monkeypatch.setattr(main, "get_explanation_model", unavailable)
+    response = await client.post("/api/trip/plan", json=request_body())
+    assert response.status_code == 200 and response.json()["ai_explanation"] is None
+
+
+@pytest.mark.asyncio
+async def test_no_eligible_selected_places_creates_no_client(monkeypatch, client, enrichment_env):
+    planned = enrichment_plan()
+    planned = replace(planned, places=tuple(
+        replace(p, tags={"wikidata": "invalid"}) for p in planned.places
+    ))
+    monkeypatch.setattr(main, "run_trip_planning", lambda request: _return(planned))
+    monkeypatch.setattr(main, "get_explanation_model", lambda: CapturingExplanation())
+    monkeypatch.setattr(main, "AsyncClient", lambda: pytest.fail("HTTP client created"))
+    monkeypatch.setattr(main, "enrich_selected_places", lambda *a: pytest.fail("enrichment called"))
+    response = await client.post("/api/trip/plan", json=request_body())
+    assert response.status_code == 200 and response.json()["ai_explanation"] is not None
+
+
+@pytest.mark.asyncio
+async def test_selected_enrichment_reaches_graph_without_changing_plan(
+    monkeypatch, client, enrichment_env,
+):
+    planned = enrichment_plan()
+    calls = []
+    received = []
+    model = CapturingExplanation()
+    real_enrich = main.enrich_selected_places
+
+    async def capture(places, http_client):
+        received.extend(places)
+        return await real_enrich(places, http_client)
+
+    def handler(request):
+        qid = request.url.params["ids"]
+        calls.append(qid)
+        if qid == "Q102":
+            return httpx.Response(404)
+        if qid == "Q103":
+            return httpx.Response(200, json={"entities": {qid: {"id": qid, "missing": ""}}})
+        return httpx.Response(200, json={"entities": {qid: {
+            "id": qid, "type": "item", "lastrevid": 456,
+            "labels": {"en": {"language": "en", "value": "Place 1"}},
+            "descriptions": {"en": {"language": "en", "value": "A coastal fort"}},
+        }}})
+
+    clients = install_enrichment_transport(monkeypatch, planned, handler)
+    monkeypatch.setattr(main, "enrich_selected_places", capture)
+    monkeypatch.setattr(main, "get_explanation_model", lambda: model)
+    response = await client.post("/api/trip/plan", json=request_body())
+    assert response.status_code == 200
+    assert all(a is b for a, b in zip(received, planned.places[:3]))
+    assert len(received) == 3 and calls == ["Q101", "Q102", "Q103"]
+    assert len(clients) == 1 and clients[0].is_closed
+    data = json.loads(model.prompts[0].split("Trip context JSON:\n", 1)[1])
+    assert set(data["place_enrichments"]) == {"node/1"}
+    assert data["place_enrichments"]["node/1"]["facts"][0]["value"] == "A coastal fort"
+    assert data["place_enrichments"]["node/1"]["facts"][0]["source"]["entity_id"] == "Q101"
+    assert [s["stop_id"] for s in response.json()["itinerary"]["stops"]] == [
+        "node/1", "node/2", "node/3",
+    ]
+    assert response.json()["route"]["distance_km"] == planned.route["distance_km"]
+    assert response.json()["ai_explanation"] is not None
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_enrichment_is_not_sent_to_model(monkeypatch, client, enrichment_env):
+    planned = enrichment_plan()
+    model = CapturingExplanation()
+
+    def handler(request):
+        qid = request.url.params["ids"]
+        return httpx.Response(200, json={"entities": {qid: {
+            "id": qid, "type": "item",
+            "claims": {"P31": [{"rank": "normal", "mainsnak": {
+                "property": "P31", "snaktype": "value", "datatype": "wikibase-item",
+                "datavalue": {"type": "wikibase-entityid", "value": {
+                    "entity-type": "item", "id": "Q999", "numeric-id": 999,
+                }},
+            }}]},
+        }}})
+
+    install_enrichment_transport(monkeypatch, planned, handler)
+    monkeypatch.setattr(main, "get_explanation_model", lambda: model)
+    response = await client.post("/api/trip/plan", json=request_body())
+    assert response.status_code == 200
+    assert "place_enrichments" not in json.loads(model.prompts[0].split("Trip context JSON:\n", 1)[1])
+
+
+@pytest.mark.asyncio
+async def test_cache_and_provider_failure_preserve_plan_and_gemini_fallback(
+    monkeypatch, client, enrichment_env, tmp_path,
+):
+    blocked = tmp_path / "not_a_directory"
+    blocked.write_text("file", encoding="utf-8")
+    monkeypatch.setenv("TRAVELFREE_ENRICHMENT_CACHE", str(blocked / "cache.sqlite3"))
+    clients = install_enrichment_transport(monkeypatch, enrichment_plan(), lambda _: httpx.Response(404))
+    model = CapturingExplanation(error=GoogleGenerativeAIError("fake failure"))
+    monkeypatch.setattr(main, "get_explanation_model", lambda: model)
+    response = await client.post("/api/trip/plan", json=request_body())
+    assert response.status_code == 200
+    assert response.json()["ai_explanation"] is None
+    assert response.json()["route"]["distance_km"] == 541.0
+    assert len(response.json()["itinerary"]["stops"]) == 3
+    assert len(model.prompts) == 1 and clients[0].is_closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [asyncio.CancelledError(), TypeError("unexpected bug")])
+async def test_enrichment_cancellation_and_programming_errors_propagate(
+    monkeypatch, client, enrichment_env, error,
+):
+    clients = install_enrichment_transport(
+        monkeypatch, enrichment_plan(), lambda _: pytest.fail("Unexpected HTTP"),
+    )
+    monkeypatch.setattr(main, "get_explanation_model", lambda: CapturingExplanation())
+
+    async def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(main, "enrich_selected_places", fail)
+    with pytest.raises(type(error)):
+        await client.post("/api/trip/plan", json=request_body())
+    assert len(clients) == 1 and clients[0].is_closed
+
+
+@pytest.mark.asyncio
+async def test_wikidata_client_initialization_failure_keeps_ai_flow(
+    monkeypatch, client, enrichment_env,
+):
+    planned = enrichment_plan()
+    model = CapturingExplanation()
+    attempts = []
+
+    def fail_client():
+        attempts.append("construct")
+        raise OSError("client configuration unavailable")
+
+    monkeypatch.setattr(main, "run_trip_planning", lambda request: _return(planned))
+    monkeypatch.setattr(main, "get_explanation_model", lambda: model)
+    monkeypatch.setattr(main, "AsyncClient", fail_client)
+    monkeypatch.setattr(main, "enrich_selected_places", lambda *a: pytest.fail("enrichment called"))
+
+    response = await client.post("/api/trip/plan", json=request_body())
+    assert response.status_code == 200
+    assert response.json()["route"]["distance_km"] == planned.route["distance_km"]
+    assert response.json()["ai_explanation"] is not None
+    assert attempts == ["construct"]
+    assert len(model.prompts) == 1
+    payload = json.loads(model.prompts[0].split("Trip context JSON:\n", 1)[1])
+    assert "place_enrichments" not in payload

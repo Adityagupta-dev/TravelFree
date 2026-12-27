@@ -76,7 +76,7 @@ def test_fingerprint_stability_and_identity_invalidation(place):
         replace(place, tags={"wikidata": "Q456"}),
     ):
         assert fingerprint_place(changed) != fingerprint
-    assert fingerprint_place(place, "2") != fingerprint
+    assert fingerprint_place(place, "1") != fingerprint_place(place, "2")
     assert fingerprint_place(replace(place, latitude=-0.0)) == fingerprint_place(replace(place, latitude=0))
     for invalid in (math.nan, math.inf, 91, True):
         with pytest.raises(ValueError):
@@ -94,6 +94,18 @@ def test_round_trip_and_expiry_boundary(cache, place):
     assert lookup(cache, key, NOW - timedelta(seconds=1)).state == "miss"
     assert lookup(cache, fingerprint_place(replace(place, name="Other"))).state == "miss"
     assert cache.lookup("wikidata", "node/1", key, now=NOW).state == "miss"
+
+
+def test_matching_policy_version_isolates_cached_entries(cache, place):
+    old_key = fingerprint_place(place, "1")
+    new_key = fingerprint_place(place, "2")
+    assert fingerprint_place(place) == new_key
+    assert store(cache, old_key, record("ambiguous"))
+    assert lookup(cache, new_key).state == "miss"
+
+    assert store(cache, new_key)
+    assert lookup(cache, new_key).record == record()
+    assert lookup(cache, old_key).record == record("ambiguous")
 
 
 @pytest.mark.parametrize("result", [

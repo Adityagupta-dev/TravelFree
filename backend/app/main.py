@@ -4,9 +4,11 @@ from contextlib import nullcontext
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from httpx import AsyncClient
 from pydantic import ValidationError
 
-from app.places import OverpassMalformedResponseError, OverpassUnavailableError
+from app.places import OSMPlace, OverpassMalformedResponseError, OverpassUnavailableError
+from app.place_enrichment_service import _has_wikidata_reference, enrich_selected_places
 from app.performance import TIMING_HEADER, collect_stage_timings, measure_stage
 from app.itinerary_graph import (
     ExplanationProviderError,
@@ -72,7 +74,7 @@ async def plan_trip(request: TripPlanRequest, http_request: Request, response: R
         result = await _plan_trip(request)
         with measure_stage("response_construction"):
             payload = _build_trip_response(result)
-        payload = await _add_optional_ai_explanation(request, payload)
+        payload = await _add_optional_ai_explanation(request, payload, result.places)
     if collect:
         response.headers[TIMING_HEADER] = json.dumps(
             {stage: round(seconds, 6) for stage, seconds in timings.items()},
@@ -84,14 +86,42 @@ async def plan_trip(request: TripPlanRequest, http_request: Request, response: R
 async def _add_optional_ai_explanation(
     request: TripPlanRequest,
     response_payload: TripPlanResponse,
+    places: tuple[OSMPlace, ...],
 ) -> TripPlanResponse:
     """Add advisory prose while keeping deterministic response data intact."""
     if not is_explanation_configured():
         return response_payload
 
-    model = get_explanation_model()
+    try:
+        model = get_explanation_model()
+    except ExplanationProviderError as exc:
+        logger.warning("Optional AI setup failed; deterministic response retained (%s).", type(exc).__name__)
+        return response_payload
     if model is None:
         return response_payload
+
+    by_id: dict[str, OSMPlace] = {}
+    for place in places:
+        by_id.setdefault(place.stop_id, place)
+    selected = []
+    seen = set()
+    for stop in response_payload.itinerary.stops:
+        place = by_id.get(stop.stop_id)
+        if place is not None and stop.stop_id not in seen and _has_wikidata_reference(place):
+            selected.append(place)
+            seen.add(stop.stop_id)
+
+    enrichments = {}
+    if selected:
+        # This batch owns the client. The service initializes the cache and
+        # leaves the client open for its caller to close.
+        try:
+            client = AsyncClient()
+        except OSError as exc:
+            logger.warning("Wikidata client initialization failed (%s).", type(exc).__name__)
+        else:
+            async with client:
+                enrichments = await enrich_selected_places(selected, client)
 
     context = TripExplanationContext(
         origin=request.origin,
@@ -104,6 +134,7 @@ async def _add_optional_ai_explanation(
             *response_payload.warnings,
             *response_payload.fuel_analysis.warnings,
         ],
+        place_enrichments=enrichments,
     )
     graph = build_itinerary_explanation_graph(model)
     try:
