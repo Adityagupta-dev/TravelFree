@@ -19,6 +19,23 @@ def enrichment_cache_path() -> Path:
     return (path if path.is_absolute() else REPOSITORY_ROOT / path).resolve()
 
 
+def explanation_cache_path() -> Path:
+    """Resolve the private trip snapshot database independently of place enrichment."""
+    configured = os.environ.get("TRAVELFREE_EXPLANATION_CACHE", "").strip()
+    path = Path(configured).expanduser() if configured else Path("backend/.cache/trip_explanations.sqlite3")
+    return (path if path.is_absolute() else REPOSITORY_ROOT / path).resolve()
+
+
+def ai_daily_budget() -> int:
+    """Local generation attempts per UTC day. New generation requires an explicit limit."""
+    value = os.environ.get("TRAVELFREE_AI_DAILY_BUDGET", "").strip()
+    if not value:
+        return 0
+    if not value.isascii() or not value.isdecimal() or int(value) > 2**63 - 1:
+        raise ValueError("TRAVELFREE_AI_DAILY_BUDGET must be a non-negative SQLite integer")
+    return int(value)
+
+
 def validate_wikidata_user_agent(value: str) -> str:
     """Check identifier and contact syntax. Deployment must verify contact ownership."""
     if not isinstance(value, str):

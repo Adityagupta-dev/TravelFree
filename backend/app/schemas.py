@@ -138,6 +138,56 @@ class TripExplanationResult(BaseModel):
     referenced_stop_ids: list[str] = Field(default_factory=list)
 
 
+ExplanationContextId = Annotated[str, Field(
+    strict=True, min_length=43, max_length=43, pattern=r"^[A-Za-z0-9_-]+$",
+)]
+ExplanationStatus = Literal["cached", "generated", "unavailable", "rate_limited", "invalid"]
+ExplanationReason = Literal[
+    "disabled", "provider_not_configured", "provider_timeout", "provider_error",
+    "storage_unavailable", "generation_in_progress", "generation_lease_lost", "provider_rate_limited",
+    "daily_budget_exhausted", "context_unavailable", "context_invalid", "invalid_model_output",
+]
+
+
+class TripExplanationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    explanation_context_id: ExplanationContextId = Field(repr=False)
+
+
+class TripExplanationResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: ExplanationStatus
+    ai_explanation: TripExplanationResult | None = None
+    reason: ExplanationReason | None = None
+    retry_after_seconds: int | None = Field(default=None, strict=True, ge=0)
+
+    @model_validator(mode="after")
+    def consistent_outcome(self):
+        if self.status in {"cached", "generated"}:
+            if self.ai_explanation is None or not self.ai_explanation.summary.strip():
+                raise ValueError("Successful explanations require a nonblank summary")
+            if self.reason is not None or self.retry_after_seconds is not None:
+                raise ValueError("Successful explanations cannot include failure details")
+            return self
+
+        allowed = {
+            "unavailable": {"disabled", "provider_not_configured", "provider_timeout",
+                            "provider_error", "storage_unavailable", "generation_in_progress",
+                            "generation_lease_lost", "invalid_model_output"},
+            "rate_limited": {"provider_rate_limited", "daily_budget_exhausted"},
+            "invalid": {"context_unavailable", "context_invalid", "invalid_model_output"},
+        }
+        if self.ai_explanation is not None or self.reason not in allowed[self.status]:
+            raise ValueError("Failure must have a matching reason and no explanation")
+        if self.retry_after_seconds is not None and self.reason not in {
+            "provider_rate_limited", "daily_budget_exhausted", "generation_in_progress",
+        }:
+            raise ValueError("Retry interval does not apply to this reason")
+        return self
+
+
 class TripPlanResponse(BaseModel):
     route: RouteResult
     fuel_analysis: FuelAnalysis
@@ -145,4 +195,5 @@ class TripPlanResponse(BaseModel):
     places: list[PlaceResult] = Field(default_factory=list)
     itinerary: ItineraryResult = Field(default_factory=ItineraryResult)
     ai_explanation: TripExplanationResult | None = None
+    explanation_context_id: ExplanationContextId | None = Field(default=None, repr=False)
     warnings: list[str] = Field(default_factory=list)

@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react'
 import type { PlaceCategory, TripPlanResponse } from '../types/api'
 import FuelPanel from './FuelPanel'
-import ItineraryPanel from './ItineraryPanel'
+import ItineraryPanel, { type ExplanationState } from './ItineraryPanel'
 import PlacesExplorer from './PlacesExplorer'
 import type { ExplorerEntry } from './PlacesExplorer'
 import { placeCategoryLabels, placeCategoryOrder } from './placeCategories'
@@ -13,6 +13,8 @@ type View = typeof views[number]
 
 interface TripResultsPanelProps {
   trip?: TripPlanResponse
+  explanation: ExplanationState
+  onGenerateExplanation?: () => void
   loading: boolean
   visibleCategories: Record<PlaceCategory, boolean>
   onCategoryVisibilityChange: (category: PlaceCategory, visible: boolean) => void
@@ -23,6 +25,8 @@ interface TripResultsPanelProps {
 
 export default function TripResultsPanel({
   trip,
+  explanation,
+  onGenerateExplanation,
   loading,
   visibleCategories,
   onCategoryVisibilityChange,
@@ -127,7 +131,8 @@ export default function TripResultsPanel({
               {activeView === 'Itinerary' && (
                 <ItineraryPanel
                   itinerary={trip.itinerary}
-                  aiExplanation={trip.ai_explanation}
+                  explanation={explanation}
+                  onGenerateExplanation={onGenerateExplanation}
                   selectedStopId={selectedPlaceId}
                   onSelectStop={onSelectStop}
                 />

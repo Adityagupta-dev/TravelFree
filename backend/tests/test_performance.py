@@ -49,6 +49,7 @@ async def test_collection_is_request_local_and_propagates_to_threads():
 
 @pytest.mark.asyncio
 async def test_endpoint_opt_in_reports_real_stages_without_changing_body(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRAVELFREE_EXPLANATION_CACHE", str(tmp_path / "contexts.sqlite"))
     monkeypatch.setenv("TRAVELFREE_LLM_ENABLED", "false")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     geometry = {"type": "LineString", "coordinates": [[72.88, 19.07], [73.08, 19.27]]}
@@ -76,7 +77,10 @@ async def test_endpoint_opt_in_reports_real_stages_without_changing_body(tmp_pat
         plain = await client.post("/api/trip/plan", json=body)
         measured = await client.post("/api/trip/plan", json=body, headers={TIMING_HEADER: "1"})
     assert plain.status_code == measured.status_code == 200
-    assert plain.json() == measured.json()
+    first, second = plain.json(), measured.json()
+    first_id, second_id = first.pop("explanation_context_id"), second.pop("explanation_context_id")
+    assert first_id and second_id and first_id != second_id
+    assert first == second
     assert TIMING_HEADER not in plain.headers
     timings = json.loads(measured.headers[TIMING_HEADER])
     assert set(timings) == set(STAGES) - {

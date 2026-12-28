@@ -1,7 +1,8 @@
 import { useRef, useState } from 'react'
 import TripPlannerForm from '../components/TripPlannerForm'
 import TripResultsPanel from '../components/TripResultsPanel'
-import { planTrip } from '../services/tripService'
+import type { ExplanationState } from '../components/ItineraryPanel'
+import { planTrip, requestTripExplanation } from '../services/tripService'
 import type { PlaceCategory, TripPlanResponse } from '../types/api'
 import type { TripFormData } from '../types/trip'
 
@@ -27,12 +28,34 @@ export default function HomePage() {
   const [selectedPlaceId, setSelectedPlaceId] = useState<string | null>(null)
   const [visibleCategories, setVisibleCategories] = useState({ ...allCategoriesVisible })
   const requestInFlight = useRef(false)
+  const explanationRequest = useRef<AbortController | null>(null)
+  const [explanation, setExplanation] = useState<ExplanationState>('idle')
   const trip = plannedTrip?.response
+  const contextId = trip?.explanation_context_id
+  const validContext = typeof contextId === 'string' && /^[A-Za-z0-9_-]{43}$/.test(contextId)
 
   function clearResults() {
+    explanationRequest.current?.abort()
+    explanationRequest.current = null
+    setExplanation('idle')
     setPlannedTrip(null)
     setRequestError(null)
     setSelectedPlaceId(null)
+  }
+
+  async function generateExplanation() {
+    if (!validContext || explanationRequest.current) return
+    const controller = new AbortController()
+    explanationRequest.current = controller
+    setExplanation('loading')
+    try {
+      const outcome = await requestTripExplanation({ explanation_context_id: contextId }, controller.signal)
+      if (!controller.signal.aborted) setExplanation(outcome)
+    } catch {
+      if (!controller.signal.aborted) setExplanation('failed')
+    } finally {
+      if (explanationRequest.current === controller) explanationRequest.current = null
+    }
   }
 
   async function handleSubmit(details: TripFormData) {
@@ -69,6 +92,8 @@ export default function HomePage() {
       </div>
       <TripResultsPanel
         trip={trip}
+        explanation={explanation}
+        onGenerateExplanation={validContext ? generateExplanation : undefined}
         loading={loading}
         visibleCategories={visibleCategories}
         onCategoryVisibilityChange={(category, visible) => {

@@ -29,6 +29,8 @@ from app.schemas import (
 
 PROVIDER_TIMEOUT_SECONDS = 15.0
 MODEL_DEADLINE_SECONDS = 20.0
+# Bump when the prompt's meaning changes, so prior explanations are not reused.
+EXPLANATION_PROMPT_VERSION = "1"
 
 
 def _verified_enrichments(value) -> dict[str, PlaceEnrichment]:

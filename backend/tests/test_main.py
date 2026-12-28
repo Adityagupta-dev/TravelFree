@@ -1,6 +1,8 @@
 from collections import Counter
 import asyncio
 from dataclasses import replace
+from datetime import datetime, timezone, timedelta
+import sqlite3
 import json
 from pathlib import Path
 
@@ -13,7 +15,8 @@ from langchain_core.exceptions import OutputParserException
 from langchain_google_genai.chat_models import GoogleAPIError, GoogleGenerativeAIError, GoogleTimeoutError
 
 from app import main, place_discovery, places as places_service, trip_planning
-from app import itinerary_graph, latency
+from app import explanation_service as service, itinerary_graph, latency
+from app.explanation_store import ExplanationStore, ExplanationStoreUnavailable, StoredTripExplanationContext
 from app.fuel import FuelResult, FuelStopRecommendation, SequentialFuelPlan
 from app.places import (
     OSMPlace,
@@ -28,7 +31,6 @@ from app.routing import (
     UnsupportedLocationError,
 )
 from app.trip_planning import TripPlanningResult
-from app.itinerary_graph import ExplanationProviderError, ExplanationValidationError
 from app.schemas import ItineraryResult, ItineraryStop
 
 
@@ -103,8 +105,19 @@ async def client():
 
 
 @pytest.fixture(autouse=True)
-def disable_live_ai_by_default(monkeypatch):
-    """Keep endpoint tests deterministic unless a test explicitly injects a fake."""
+def disable_live_ai_by_default(monkeypatch, tmp_path):
+    """Use a private database and pass test doubles through the real service boundary."""
+    monkeypatch.setenv("TRAVELFREE_EXPLANATION_CACHE", str(tmp_path / "contexts.sqlite"))
+    monkeypatch.setenv("TRAVELFREE_AI_DAILY_BUDGET", "5")
+
+    async def generate(snapshot, store):
+        return await service.generate_trip_explanation(
+            snapshot, store, model_factory=service.get_explanation_model,
+            enrich=service.enrich_selected_places,
+        )
+
+    monkeypatch.setattr(main, "generate_trip_explanation", generate)
+    monkeypatch.setattr(service, "get_explanation_model", lambda: pytest.fail("Unexpected model setup"))
     monkeypatch.setenv("TRAVELFREE_LLM_ENABLED", "false")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
 
@@ -221,131 +234,161 @@ async def test_no_discovered_places_returns_empty_list(monkeypatch, client):
     assert response.json()["places_discovery_status"] == "available"
 
 
+async def explain(client, plan):
+    assert plan.status_code == 200 and plan.json()["ai_explanation"] is None
+    reference = plan.json()["explanation_context_id"]
+    assert len(reference) == 43
+    return await client.post("/api/trip/explanation", json={"explanation_context_id": reference})
+
+
 @pytest.mark.asyncio
-async def test_ai_disabled_returns_deterministic_response_unchanged(monkeypatch, client):
-    monkeypatch.setenv("TRAVELFREE_LLM_ENABLED", "false")
+@pytest.mark.parametrize("enabled", ["true", "false"])
+async def test_plan_never_calls_explanation_or_providers(monkeypatch, client, enabled, caplog):
+    monkeypatch.setattr(latency.logger, "handlers", [caplog.handler])
+    monkeypatch.setattr(latency.logger, "propagate", False)
+    monkeypatch.setenv("TRAVELFREE_LLM_ENABLED", enabled)
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    monkeypatch.setattr(main, "run_trip_planning", lambda request: _return(result()))
-    monkeypatch.setattr(
-        main,
-        "get_explanation_model",
-        lambda: pytest.fail("Model factory must not be called when AI is disabled"),
-    )
+    planned = enrichment_plan()
+    monkeypatch.setattr(main, "run_trip_planning", lambda request: _return(planned))
 
+    def forbidden(*args, **kwargs):
+        pytest.fail("Unexpected explanation or provider work")
+
+    monkeypatch.setattr(main, "generate_trip_explanation", forbidden)
+    monkeypatch.setattr(service.httpx, "AsyncClient", forbidden)
+    monkeypatch.setattr(service, "enrich_selected_places", forbidden)
+    monkeypatch.setattr(service, "get_explanation_model", forbidden)
     response = await client.post("/api/trip/plan", json=request_body())
-    payload = response.json()
-
-    assert response.status_code == 200
-    assert payload["route"]["distance_km"] == 541.0
-    assert payload["places"] == []
-    assert payload["itinerary"] == {"summary": "", "stops": []}
-    assert payload["ai_explanation"] is None
+    assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+    data = response.json()
+    reference = data.pop("explanation_context_id")
+    assert reference and reference not in caplog.text
+    assert data == main._build_trip_response(planned).model_dump(mode="json", exclude={"explanation_context_id"})
+    events = [json.loads(r.getMessage()) for r in caplog.records if r.name == "app.latency"]
+    assert [e["stage"] for e in events] == ["trip.snapshot", "trip"]
+    assert events[0]["stored"] and events[-1]["operation"] == "plan"
+    assert events[-1]["http_attempts"] == 0
 
 
 @pytest.mark.asyncio
-async def test_missing_api_key_returns_deterministic_response_unchanged(monkeypatch, client):
-    monkeypatch.setenv("TRAVELFREE_LLM_ENABLED", "true")
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    monkeypatch.setattr(main, "run_trip_planning", lambda request: _return(result()))
-    monkeypatch.setattr(
-        main,
-        "get_explanation_model",
-        lambda: pytest.fail("Model factory must not be called without an API key"),
-    )
+@pytest.mark.parametrize("failure", ["init", "write", "sqlite", "invalid_snapshot", "unsafe_path"])
+async def test_snapshot_failure_keeps_plan(monkeypatch, client, failure, tmp_path):
+    planned = enrichment_plan()
 
+    def fail(*args, **kwargs):
+        if failure == "sqlite":
+            raise sqlite3.OperationalError("private")
+        raise ExplanationStoreUnavailable("private")
+
+    if failure == "init":
+        monkeypatch.setattr(ExplanationStore, "initialize", lambda self: False)
+    elif failure == "unsafe_path":
+        monkeypatch.setenv("TRAVELFREE_ENRICHMENT_CACHE", str(tmp_path / "contexts.sqlite"))
+    elif failure == "invalid_snapshot":
+        planned = replace(planned, places=())
+    else:
+        monkeypatch.setattr(ExplanationStore, "store", fail)
+    monkeypatch.setattr(main, "run_trip_planning", lambda request: _return(planned))
     response = await client.post("/api/trip/plan", json=request_body())
-
     assert response.status_code == 200
-    assert response.json()["ai_explanation"] is None
-    assert response.json()["fuel_analysis"]["estimated_fuel_required_l"] == 27.05
+    assert response.json() == main._build_trip_response(planned).model_dump(mode="json")
+    assert response.json()["explanation_context_id"] is None
 
 
 @pytest.mark.asyncio
-async def test_successful_fake_model_invocation_adds_explanation(monkeypatch, client):
+async def test_explanation_from_snapshot_then_cached(monkeypatch, client, caplog):
+    monkeypatch.setattr(latency.logger, "handlers", [caplog.handler])
+    monkeypatch.setattr(latency.logger, "propagate", False)
     monkeypatch.setenv("TRAVELFREE_LLM_ENABLED", "true")
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    monkeypatch.setattr(main, "run_trip_planning", lambda request: _return(result()))
+    station = place(7, 0.5)
+    planned = result([station], [recommendation(station, "required", -0.61)])
+    monkeypatch.setattr(main, "run_trip_planning", lambda request: _return(planned))
+    plan = await client.post("/api/trip/plan", json=request_body())
+    monkeypatch.setattr(main, "run_trip_planning", lambda request: pytest.fail("Replanning"))
+    model = CapturingExplanation()
+    monkeypatch.setattr(service, "get_explanation_model", lambda: model)
+    first = await explain(client, plan)
+    second = await explain(client, plan)
+    assert first.status_code == second.status_code == 200
+    assert first.json()["status"] == "generated" and second.json()["status"] == "cached"
+    assert first.json()["ai_explanation"] == second.json()["ai_explanation"]
+    assert first.headers["cache-control"] == "no-store"
+    assert len(model.prompts) == 1
+    context = json.loads(model.prompts[0].split("Trip context JSON:\n")[1])
+    assert context["origin"] == "Mumbai" and context["destination"] == "Panaji"
+    assert context["fuel_stops"] == plan.json()["fuel_analysis"]["recommended_stops"]
+    assert plan.json()["explanation_context_id"] not in caplog.text
+    events = [json.loads(r.getMessage()) for r in caplog.records if r.name == "app.latency"]
+    assert [e["hit"] for e in events if e["stage"] == "trip.ai.cache_lookup"] == [False, True]
+    for stage in ("trip.ai.reservation", "trip.ai.graph.model", "trip.ai.publication"):
+        assert sum(e["stage"] == stage for e in events) == 1
 
-    class FakeModel:
-        async def ainvoke(self, prompt):
-            assert '"origin": "Mumbai"' in prompt
-            assert '"destination": "Panaji"' in prompt
-            return {"summary": "The trip has a validated deterministic plan."}
 
-    monkeypatch.setattr(main, "get_explanation_model", lambda: FakeModel())
-
-    response = await client.post("/api/trip/plan", json=request_body())
-    payload = response.json()
-
-    assert response.status_code == 200
-    assert payload["ai_explanation"] == {
-        "summary": "The trip has a validated deterministic plan.",
-        "stop_explanations": [],
-        "referenced_stop_ids": [],
+@pytest.mark.asyncio
+async def test_expired_and_unknown_are_indistinguishable(monkeypatch, client):
+    store = ExplanationStore()
+    assert store.initialize()
+    snapshot = StoredTripExplanationContext.from_plan(
+        main.TripPlanRequest(**request_body()), main._build_trip_response(result()), (),
+    )
+    expired = store.store(snapshot, now=datetime.now(timezone.utc) - timedelta(hours=1))
+    monkeypatch.setattr(main, "generate_trip_explanation", lambda *a: pytest.fail("Unexpected service"))
+    responses = [await client.post("/api/trip/explanation", json={"explanation_context_id": ref})
+                 for ref in (expired, "Z" * 43)]
+    assert all(r.status_code == 404 for r in responses)
+    assert responses[0].json() == responses[1].json() == {
+        "status": "invalid", "reason": "context_unavailable", "ai_explanation": None,
+        "retry_after_seconds": None,
     }
-    assert payload["route"]["distance_km"] == 541.0
-    assert payload["fuel_analysis"]["estimated_fuel_required_l"] == 27.05
 
 
 @pytest.mark.asyncio
-async def test_model_failure_preserves_deterministic_response(monkeypatch, client, caplog):
-    monkeypatch.setenv("TRAVELFREE_LLM_ENABLED", "true")
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    monkeypatch.setattr(main, "run_trip_planning", lambda request: _return(result()))
-
-    class FailingModel:
-        async def ainvoke(self, prompt):
-            raise GoogleGenerativeAIError(
-                "provider details containing sensitive request data"
-            )
-
-    monkeypatch.setattr(main, "get_explanation_model", lambda: FailingModel())
-
-    response = await client.post("/api/trip/plan", json=request_body())
-
-    assert response.status_code == 200
-    assert response.json()["ai_explanation"] is None
-    assert response.json()["route"]["distance_km"] == 541.0
-    assert "ExplanationProviderError" in caplog.text
-    assert "sensitive request data" not in caplog.text
+@pytest.mark.parametrize("field", ["itinerary", "fuel_stops", "places", "place_enrichments", "prompt"])
+async def test_rejects_untrusted_explanation_inputs(client, monkeypatch, field):
+    monkeypatch.setattr(main, "_resolve_snapshot", lambda *a: pytest.fail("Unexpected lookup"))
+    reference = "A" * 43
+    for body in ({"explanation_context_id": reference, field: "private"}, {},
+                 {"explanation_context_id": "private"}, {"explanation_context_id": 42}):
+        response = await client.post("/api/trip/explanation", json=body)
+        assert response.status_code == 422 and response.json()["reason"] == "context_invalid"
+        assert "private" not in response.text and reference not in response.text
 
 
 @pytest.mark.asyncio
-async def test_invalid_ai_output_preserves_deterministic_response(monkeypatch, client, caplog):
-    monkeypatch.setenv("TRAVELFREE_LLM_ENABLED", "true")
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+async def test_lookup_storage_error(client, monkeypatch):
+    def fail(*args, **kwargs):
+        raise ExplanationStoreUnavailable("private")
+
+    monkeypatch.setattr(ExplanationStore, "lookup", fail)
+    response = await client.post("/api/trip/explanation", json={"explanation_context_id": "A" * 43})
+    assert response.status_code == 503 and response.json()["reason"] == "storage_unavailable"
+    assert "private" not in response.text
+
+
+@pytest.mark.asyncio
+async def test_budget_and_disabled_statuses(client, monkeypatch):
     monkeypatch.setattr(main, "run_trip_planning", lambda request: _return(result()))
-
-    class InvalidModel:
-        async def ainvoke(self, prompt):
-            return {"summary": "Invalid output.", "unexpected": "field"}
-
-    monkeypatch.setattr(main, "get_explanation_model", lambda: InvalidModel())
-
-    response = await client.post("/api/trip/plan", json=request_body())
-
-    assert response.status_code == 200
-    assert response.json()["ai_explanation"] is None
-    assert response.json()["route"]["distance_km"] == 541.0
-    assert "ExplanationValidationError" in caplog.text
+    plan = await client.post("/api/trip/plan", json=request_body())
+    response = await explain(client, plan)
+    assert response.status_code == 503 and response.json()["reason"] == "disabled"
+    monkeypatch.setenv("TRAVELFREE_LLM_ENABLED", "true")
+    monkeypatch.setenv("TRAVELFREE_AI_DAILY_BUDGET", "0")
+    model = CapturingExplanation()
+    monkeypatch.setattr(service, "get_explanation_model", lambda: model)
+    response = await explain(client, plan)
+    assert response.status_code == 429 and response.json()["status"] == "rate_limited"
+    assert response.json()["reason"] == "daily_budget_exhausted" and not model.prompts
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("error", [KeyError("bug"), AttributeError("bug"), TypeError("bug")])
 async def test_unexpected_ai_integration_errors_propagate(monkeypatch, client, error):
     monkeypatch.setenv("TRAVELFREE_LLM_ENABLED", "true")
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     monkeypatch.setattr(main, "run_trip_planning", lambda request: _return(result()))
-    monkeypatch.setattr(main, "is_explanation_configured", lambda: True)
-    monkeypatch.setattr(main, "get_explanation_model", lambda: object())
-
-    def broken_graph(_model):
-        raise error
-
-    monkeypatch.setattr(main, "build_itinerary_explanation_graph", broken_graph)
-
+    monkeypatch.setattr(service, "get_explanation_model", lambda: CapturingExplanation(error))
+    plan = await client.post("/api/trip/plan", json=request_body())
     with pytest.raises(type(error), match="bug"):
-        await client.post("/api/trip/plan", json=request_body())
+        await explain(client, plan)
 
 
 @pytest.mark.asyncio
@@ -613,37 +656,16 @@ class CapturingExplanation:
 
 def install_enrichment_transport(monkeypatch, planned, handler):
     clients = []
+    http_client = httpx.AsyncClient
 
     def make_client():
-        instance = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        instance = http_client(transport=httpx.MockTransport(handler))
         clients.append(instance)
         return instance
 
-    monkeypatch.setattr(main, "AsyncClient", make_client)
+    monkeypatch.setattr(service.httpx, "AsyncClient", make_client)
     monkeypatch.setattr(main, "run_trip_planning", lambda request: _return(planned))
     return clients
-
-
-@pytest.mark.asyncio
-async def test_disabled_ai_never_enriches(monkeypatch, client):
-    monkeypatch.setattr(main, "run_trip_planning", lambda request: _return(enrichment_plan()))
-    monkeypatch.setattr(main, "AsyncClient", lambda: pytest.fail("HTTP client created"))
-    monkeypatch.setattr(main, "enrich_selected_places", lambda *a: pytest.fail("enrichment called"))
-    response = await client.post("/api/trip/plan", json=request_body())
-    assert response.status_code == 200 and response.json()["ai_explanation"] is None
-
-
-@pytest.mark.asyncio
-async def test_unavailable_gemini_setup_skips_enrichment(monkeypatch, client, enrichment_env):
-    monkeypatch.setattr(main, "run_trip_planning", lambda request: _return(enrichment_plan()))
-    monkeypatch.setattr(main, "AsyncClient", lambda: pytest.fail("HTTP client created"))
-
-    def unavailable():
-        raise ExplanationProviderError("setup failed")
-
-    monkeypatch.setattr(main, "get_explanation_model", unavailable)
-    response = await client.post("/api/trip/plan", json=request_body())
-    assert response.status_code == 200 and response.json()["ai_explanation"] is None
 
 
 @pytest.mark.asyncio
@@ -653,10 +675,10 @@ async def test_no_eligible_selected_places_creates_no_client(monkeypatch, client
         replace(p, tags={"wikidata": "invalid"}) for p in planned.places
     ))
     monkeypatch.setattr(main, "run_trip_planning", lambda request: _return(planned))
-    monkeypatch.setattr(main, "get_explanation_model", lambda: CapturingExplanation())
-    monkeypatch.setattr(main, "AsyncClient", lambda: pytest.fail("HTTP client created"))
-    monkeypatch.setattr(main, "enrich_selected_places", lambda *a: pytest.fail("enrichment called"))
-    response = await client.post("/api/trip/plan", json=request_body())
+    monkeypatch.setattr(service, "get_explanation_model", lambda: CapturingExplanation())
+    monkeypatch.setattr(service.httpx, "AsyncClient", lambda: pytest.fail("HTTP client created"))
+    monkeypatch.setattr(service, "enrich_selected_places", lambda *a: pytest.fail("enrichment called"))
+    response = await explain(client, await client.post("/api/trip/plan", json=request_body()))
     assert response.status_code == 200 and response.json()["ai_explanation"] is not None
 
 
@@ -668,7 +690,7 @@ async def test_selected_enrichment_reaches_graph_without_changing_plan(
     calls = []
     received = []
     model = CapturingExplanation()
-    real_enrich = main.enrich_selected_places
+    real_enrich = service.enrich_selected_places
 
     async def capture(places, http_client):
         received.extend(places)
@@ -688,11 +710,13 @@ async def test_selected_enrichment_reaches_graph_without_changing_plan(
         }}})
 
     clients = install_enrichment_transport(monkeypatch, planned, handler)
-    monkeypatch.setattr(main, "enrich_selected_places", capture)
-    monkeypatch.setattr(main, "get_explanation_model", lambda: model)
+    monkeypatch.setattr(service, "enrich_selected_places", capture)
+    monkeypatch.setattr(service, "get_explanation_model", lambda: model)
     response = await client.post("/api/trip/plan", json=request_body())
     assert response.status_code == 200
-    assert all(a is b for a, b in zip(received, planned.places[:3]))
+    assert not received and not calls
+    generated = await explain(client, response)
+    assert received == list(planned.places[:3])
     assert len(received) == 3 and calls == ["Q101", "Q102", "Q103"]
     assert len(clients) == 1 and clients[0].is_closed
     data = json.loads(model.prompts[0].split("Trip context JSON:\n", 1)[1])
@@ -703,7 +727,7 @@ async def test_selected_enrichment_reaches_graph_without_changing_plan(
         "node/1", "node/2", "node/3",
     ]
     assert response.json()["route"]["distance_km"] == planned.route["distance_km"]
-    assert response.json()["ai_explanation"] is not None
+    assert generated.json()["ai_explanation"] is not None
 
 
 @pytest.mark.asyncio
@@ -719,18 +743,24 @@ async def test_trip_latency_cold_warm_and_timeout(monkeypatch, client, enrichmen
 
     install_enrichment_transport(monkeypatch, enrichment_plan(), handle)
     model = CapturingExplanation()
-    monkeypatch.setattr(main, "get_explanation_model", lambda: model)
+    monkeypatch.setattr(service, "get_explanation_model", lambda: model)
     ids = set()
     for cold in (True, False):
         caplog.clear()
         if not cold:
             model.error = TimeoutError("private details")
-        response = await client.post("/api/trip/plan", json=request_body())
-        assert response.status_code == 200
+        body = request_body()
+        if not cold:
+            body["origin"] = "Pune"  # Different explanation fingerprint, same warm place cache.
+        plan = await client.post("/api/trip/plan", json=body)
+        caplog.clear()
+        response = await explain(client, plan)
+        assert response.status_code == (200 if cold else 503)
         assert (response.json()["ai_explanation"] is not None) == cold
         events = [json.loads(r.getMessage()) for r in caplog.records if r.name == "app.latency"]
         total = events[-1]
-        assert total["stage"] == "trip" and total["status"] == 200
+        assert total["stage"] == "trip" and total["status"] == response.status_code
+        assert total["operation"] == "explanation"
         assert total["request_id"] and total["request_id"] not in ids
         ids.add(total["request_id"])
         assert all(e["request_id"] == total["request_id"] for e in events)
@@ -739,7 +769,7 @@ async def test_trip_latency_cold_warm_and_timeout(monkeypatch, client, enrichmen
         assert total["cache_hits"] == (0 if cold else 3)
         assert total["cache_misses"] == total["http_attempts"] == (3 if cold else 0)
         stages = Counter(e["stage"] for e in events)
-        for stage in ("trip.ai", "trip.ai.model_setup", "trip.ai.client_setup",
+        for stage in ("trip.context_lookup", "trip.ai.cache_lookup", "trip.ai.reservation", "trip.ai", "trip.ai.model_setup", "trip.ai.client_setup",
                       "trip.ai.client_close", "trip.ai.batch", "trip.ai.batch.cache_init",
                       "trip.ai.graph", "trip.ai.graph.model"):
             assert stages[stage] == 1
@@ -784,7 +814,7 @@ async def test_model_failure_outcome_preserves_entire_plan(monkeypatch, client, 
     baseline = await client.post("/api/trip/plan", json=request_body())
     assert baseline.status_code == 200 and baseline.json()["ai_explanation"] is None
     caplog.clear()
-    monkeypatch.setattr(main, "is_explanation_configured", lambda: True)
+    monkeypatch.setenv("TRAVELFREE_LLM_ENABLED", "true")
     if error is None:
         # Exercise real asyncio cancellation without waiting for the production deadline.
         monkeypatch.setattr(itinerary_graph, "MODEL_DEADLINE_SECONDS", 0.01)
@@ -796,10 +826,12 @@ async def test_model_failure_outcome_preserves_entire_plan(monkeypatch, client, 
             await asyncio.sleep(30)
             pytest.fail("the invocation deadline did not fire")
 
-    monkeypatch.setattr(main, "get_explanation_model", Model)
-    response = await asyncio.wait_for(client.post("/api/trip/plan", json=request_body()), timeout=2)
-    assert response.status_code == 200
-    assert response.json() == baseline.json()
+    monkeypatch.setattr(service, "get_explanation_model", Model)
+    response = await asyncio.wait_for(explain(client, baseline), timeout=2)
+    assert response.status_code == 503 and response.json()["status"] == "unavailable"
+    assert response.json()["ai_explanation"] is None
+    if outcome == "validation_error":
+        assert response.json()["reason"] == "invalid_model_output"
     events = [json.loads(r.getMessage()) for r in caplog.records if r.name == "app.latency"]
     (invocation,) = [e for e in events if e["stage"] == "trip.ai.graph.model"]
     assert invocation["request_id"] == events[-1]["request_id"]
@@ -832,9 +864,10 @@ async def test_ambiguous_enrichment_is_not_sent_to_model(monkeypatch, client, en
         }}})
 
     install_enrichment_transport(monkeypatch, planned, handler)
-    monkeypatch.setattr(main, "get_explanation_model", lambda: model)
+    monkeypatch.setattr(service, "get_explanation_model", lambda: model)
     response = await client.post("/api/trip/plan", json=request_body())
     assert response.status_code == 200
+    assert (await explain(client, response)).status_code == 200
     assert "place_enrichments" not in json.loads(model.prompts[0].split("Trip context JSON:\n", 1)[1])
 
 
@@ -847,12 +880,14 @@ async def test_cache_and_provider_failure_preserve_plan_and_gemini_fallback(
     monkeypatch.setenv("TRAVELFREE_ENRICHMENT_CACHE", str(blocked / "cache.sqlite3"))
     clients = install_enrichment_transport(monkeypatch, enrichment_plan(), lambda _: httpx.Response(404))
     model = CapturingExplanation(error=GoogleGenerativeAIError("fake failure"))
-    monkeypatch.setattr(main, "get_explanation_model", lambda: model)
+    monkeypatch.setattr(service, "get_explanation_model", lambda: model)
     response = await client.post("/api/trip/plan", json=request_body())
     assert response.status_code == 200
     assert response.json()["ai_explanation"] is None
     assert response.json()["route"]["distance_km"] == 541.0
     assert len(response.json()["itinerary"]["stops"]) == 3
+    failed = await explain(client, response)
+    assert failed.status_code == 503 and failed.json()["reason"] == "provider_error"
     assert len(model.prompts) == 1 and clients[0].is_closed
 
 
@@ -864,14 +899,15 @@ async def test_enrichment_cancellation_and_programming_errors_propagate(
     clients = install_enrichment_transport(
         monkeypatch, enrichment_plan(), lambda _: pytest.fail("Unexpected HTTP"),
     )
-    monkeypatch.setattr(main, "get_explanation_model", lambda: CapturingExplanation())
+    monkeypatch.setattr(service, "get_explanation_model", lambda: CapturingExplanation())
 
     async def fail(*args, **kwargs):
         raise error
 
-    monkeypatch.setattr(main, "enrich_selected_places", fail)
+    monkeypatch.setattr(service, "enrich_selected_places", fail)
+    plan = await client.post("/api/trip/plan", json=request_body())
     with pytest.raises(type(error)):
-        await client.post("/api/trip/plan", json=request_body())
+        await explain(client, plan)
     assert len(clients) == 1 and clients[0].is_closed
 
 
@@ -888,14 +924,15 @@ async def test_wikidata_client_initialization_failure_keeps_ai_flow(
         raise OSError("client configuration unavailable")
 
     monkeypatch.setattr(main, "run_trip_planning", lambda request: _return(planned))
-    monkeypatch.setattr(main, "get_explanation_model", lambda: model)
-    monkeypatch.setattr(main, "AsyncClient", fail_client)
-    monkeypatch.setattr(main, "enrich_selected_places", lambda *a: pytest.fail("enrichment called"))
+    monkeypatch.setattr(service, "get_explanation_model", lambda: model)
+    monkeypatch.setattr(service.httpx, "AsyncClient", fail_client)
+    monkeypatch.setattr(service, "enrich_selected_places", lambda *a: pytest.fail("enrichment called"))
 
     response = await client.post("/api/trip/plan", json=request_body())
     assert response.status_code == 200
     assert response.json()["route"]["distance_km"] == planned.route["distance_km"]
-    assert response.json()["ai_explanation"] is not None
+    generated = await explain(client, response)
+    assert generated.json()["ai_explanation"] is not None
     assert attempts == ["construct"]
     assert len(model.prompts) == 1
     payload = json.loads(model.prompts[0].split("Trip context JSON:\n", 1)[1])

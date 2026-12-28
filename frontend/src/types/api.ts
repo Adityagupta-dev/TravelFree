@@ -102,12 +102,50 @@ export interface TripExplanationResult {
   referenced_stop_ids: string[]
 }
 
+export interface TripExplanationRequest {
+  explanation_context_id: string
+}
+
+export type TripExplanationResponse =
+  | {
+      status: 'cached' | 'generated'
+      ai_explanation: TripExplanationResult
+      reason: null
+      retry_after_seconds: null
+    }
+  | {
+      status: 'rate_limited'
+      reason: 'daily_budget_exhausted' | 'provider_rate_limited'
+      ai_explanation: null
+      retry_after_seconds: number | null
+    }
+  | {
+      status: 'unavailable'
+      reason: 'generation_in_progress'
+      ai_explanation: null
+      retry_after_seconds: number | null
+    }
+  | {
+      status: 'unavailable'
+      reason: 'disabled' | 'provider_not_configured' | 'provider_timeout' | 'provider_error'
+        | 'storage_unavailable' | 'generation_lease_lost' | 'invalid_model_output'
+      ai_explanation: null
+      retry_after_seconds: null
+    }
+  | {
+      status: 'invalid'
+      reason: 'context_unavailable' | 'context_invalid' | 'invalid_model_output'
+      ai_explanation: null
+      retry_after_seconds: null
+    }
+
 export interface TripPlanResponse {
   places_discovery_status: PlacesDiscoveryStatus
   route: RouteResult
   fuel_analysis: FuelAnalysis
   places: PlaceResult[]
   itinerary: Itinerary
-  ai_explanation?: TripExplanationResult | null
+  ai_explanation: TripExplanationResult | null
+  explanation_context_id: string | null
   warnings: string[]
 }

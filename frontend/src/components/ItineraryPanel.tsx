@@ -1,11 +1,34 @@
-import type { Itinerary, TripExplanationResult } from '../types/api'
+import type { Itinerary, TripExplanationResponse } from '../types/api'
 import { placeCategoryLabels } from './placeCategories'
+
+export type ExplanationState = 'idle' | 'loading' | 'failed' | TripExplanationResponse
 
 interface ItineraryPanelProps {
   itinerary: Itinerary
-  aiExplanation?: TripExplanationResult | null
+  explanation: ExplanationState
+  onGenerateExplanation?: () => void
   selectedStopId: string | null
   onSelectStop: (stopId: string) => void
+}
+
+function explanationMessage(state: ExplanationState) {
+  if (state === 'failed') return 'Could not load the AI explanation. Please try again.'
+  if (typeof state === 'string') return null
+  if (state.reason === 'invalid_model_output') return 'The AI explanation could not be validated. Please try again.'
+  if (state.status === 'invalid') return 'This trip reference is invalid or expired. Plan the trip again to get an explanation.'
+  if (state.status === 'rate_limited') {
+    return state.reason === 'daily_budget_exhausted'
+      ? 'TravelFree has reached its daily AI limit. The limit resets at midnight UTC.'
+      : 'The AI provider is limiting requests. Please try again later.'
+  }
+  if (state.status === 'unavailable') {
+    if (state.reason === 'disabled') return 'AI explanations are disabled for this installation. Your trip plan is still available.'
+    if (state.reason === 'provider_not_configured') return 'The AI provider has not been configured. Your trip plan is still available.'
+    if (state.reason === 'generation_in_progress') return 'An explanation is already in progress. Try again shortly.'
+    if (state.reason === 'provider_timeout') return 'The AI request timed out. Please try again.'
+    return 'AI explanations are currently unavailable. Please try again later.'
+  }
+  return null
 }
 
 function formatMinutes(seconds: number): string {
@@ -16,7 +39,8 @@ function formatMinutes(seconds: number): string {
 
 export default function ItineraryPanel({
   itinerary,
-  aiExplanation,
+  explanation,
+  onGenerateExplanation,
   selectedStopId,
   onSelectStop,
 }: ItineraryPanelProps) {
@@ -26,7 +50,15 @@ export default function ItineraryPanel({
   const summary = itinerary.summary.trim() || (stops.length
     ? 'Detours are measured per stop. The combined detour has not been evaluated.'
     : 'No non-fuel itinerary stops are available for this route.')
-  const aiSummary = aiExplanation?.summary?.trim()
+  const outcome = typeof explanation === 'object' ? explanation : null
+  const aiExplanation = outcome?.status === 'generated' || outcome?.status === 'cached'
+    ? outcome.ai_explanation : null
+  const aiSummary = aiExplanation?.summary.trim()
+  const generating = explanation === 'loading'
+  const needsNewPlan = outcome?.reason === 'context_invalid' || outcome?.reason === 'context_unavailable'
+  const message = onGenerateExplanation
+    ? explanationMessage(explanation)
+    : 'No explanation reference is available for this trip. Plan the trip again to request one.'
   const explanations = new Map(
     (aiExplanation?.stop_explanations ?? []).map((item) => [item.stop_id, item.explanation.trim()]),
   )
@@ -39,12 +71,27 @@ export default function ItineraryPanel({
       <p className="mt-1 text-sm text-[#50655e]">
         {summary}
       </p>
-      {aiSummary && (
-        <section aria-label="AI trip summary" className="mt-3 rounded-lg bg-[#edf3ed] px-3 py-2.5">
-          <h3 className="text-xs font-semibold text-[#285d49]">AI trip summary</h3>
-          <p className="mt-1 text-sm text-[#50655e]">{aiSummary}</p>
-        </section>
-      )}
+      <div className="mt-3" aria-live="polite">
+        {aiSummary ? (
+          <section aria-label="AI trip summary" className="rounded-lg bg-[#edf3ed] px-3 py-2.5">
+            <h3 className="text-xs font-semibold text-[#285d49]">AI trip summary</h3>
+            <p className="mt-1 text-sm text-[#50655e]">{aiSummary}</p>
+          </section>
+        ) : (
+          <>
+            <button
+              type="button"
+              disabled={!onGenerateExplanation || generating || needsNewPlan}
+              onClick={onGenerateExplanation}
+              aria-describedby={message ? 'explanation-message' : undefined}
+              className="min-h-10 rounded-lg bg-[#153c38] px-3 py-2 text-sm font-semibold text-white hover:bg-[#285d49] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#153c38] disabled:cursor-not-allowed disabled:bg-[#edf3ed] disabled:text-[#50655e]"
+            >
+              {generating ? 'Generating AI explanation…' : 'Generate AI explanation'}
+            </button>
+            {message && <p id="explanation-message" className="mt-2 text-sm text-[#50655e]">{message}</p>}
+          </>
+        )}
+      </div>
       {stops.length > 0 && (
         <ol className="mt-3 grid grid-cols-1 gap-3">
           {stops.map((stop) => (

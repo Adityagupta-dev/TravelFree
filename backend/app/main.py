@@ -1,24 +1,23 @@
-import logging
+import asyncio
 import json
-import sys
-from contextlib import ExitStack, nullcontext
+import logging
+import sqlite3
+from contextlib import nullcontext
+from datetime import datetime, timezone
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from httpx import AsyncClient
-from pydantic import ValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 
-from app.places import OSMPlace, OverpassMalformedResponseError, OverpassUnavailableError
-from app.place_enrichment_service import _has_wikidata_reference, enrich_selected_places
-from app.performance import TIMING_HEADER, collect_stage_timings, measure_stage
-from app.latency import TripLatencyMiddleware, count, timed
-from app.itinerary_graph import (
-    ExplanationProviderError,
-    ExplanationValidationError,
-    TripExplanationContext,
-    build_itinerary_explanation_graph,
+from app.explanation_service import generate_trip_explanation
+from app.explanation_store import (
+    ExplanationStore, ExplanationStoreUnavailable, StoredTripExplanationContext,
 )
-from app.llm_provider import get_explanation_model, is_explanation_configured
+from app.places import OSMPlace, OverpassMalformedResponseError, OverpassUnavailableError
+from app.performance import TIMING_HEADER, collect_stage_timings, measure_stage
+from app.latency import TripLatencyMiddleware, timed
 from app.routing import (
     RoutingMalformedResponseError,
     RoutingUnavailableError,
@@ -29,7 +28,8 @@ from app.schemas import (
     FuelStopResult,
     PlaceResult,
     RouteResult,
-    TripExplanationResult,
+    TripExplanationRequest,
+    TripExplanationResponse,
     TripPlanRequest,
     TripPlanResponse,
 )
@@ -66,6 +66,7 @@ app.add_middleware(
 )
 app.add_middleware(TripLatencyMiddleware)
 
+
 @app.get("/api/health")
 async def health():
     return {"status": "ok", "application": "TravelFree API"}
@@ -78,9 +79,12 @@ async def plan_trip(request: TripPlanRequest, http_request: Request, response: R
         result = await _plan_trip(request)
         with measure_stage("response_construction"):
             payload = _build_trip_response(result)
-        with timed("trip.ai") as timing:
-            payload = await _add_optional_ai_explanation(request, payload, result.places)
-            timing["has_explanation"] = payload.ai_explanation is not None
+        with timed("trip.snapshot") as timing:
+            payload.explanation_context_id = await asyncio.to_thread(
+                _save_snapshot, request, payload, result.places,
+            )
+            timing["stored"] = payload.explanation_context_id is not None
+        response.headers["Cache-Control"] = "no-store"
     if collect:
         response.headers[TIMING_HEADER] = json.dumps(
             {stage: round(seconds, 6) for stage, seconds in timings.items()},
@@ -89,91 +93,61 @@ async def plan_trip(request: TripPlanRequest, http_request: Request, response: R
     return payload
 
 
-async def _add_optional_ai_explanation(
-    request: TripPlanRequest,
-    response_payload: TripPlanResponse,
-    places: tuple[OSMPlace, ...],
-) -> TripPlanResponse:
-    """Add advisory prose while keeping deterministic response data intact."""
-    if not is_explanation_configured():
-        return response_payload
+def _open_store() -> ExplanationStore:
+    store = ExplanationStore()
+    if not store.initialize():
+        raise ExplanationStoreUnavailable()
+    return store
 
+
+def _save_snapshot(
+    request: TripPlanRequest, payload: TripPlanResponse, places: tuple[OSMPlace, ...],
+) -> str | None:
     try:
-        with timed("trip.ai.model_setup"):
-            model = get_explanation_model()
-    except ExplanationProviderError as exc:
-        logger.warning("Optional AI setup failed; deterministic response retained (%s).", type(exc).__name__)
-        return response_payload
-    if model is None:
-        return response_payload
+        snapshot = StoredTripExplanationContext.from_plan(request, payload, places)
+        return _open_store().store(snapshot, now=datetime.now(timezone.utc))
+    except (ExplanationStoreUnavailable, OSError, sqlite3.Error, ValueError) as exc:
+        # Snapshot validation and path protection can reject an otherwise usable plan.
+        logger.warning("Explanation snapshot unavailable (%s)", type(exc).__name__)
+        return None
 
-    by_id: dict[str, OSMPlace] = {}
-    for place in places:
-        by_id.setdefault(place.stop_id, place)
-    selected = []
-    seen = set()
-    for stop in response_payload.itinerary.stops:
-        place = by_id.get(stop.stop_id)
-        if place is not None and stop.stop_id not in seen and _has_wikidata_reference(place):
-            selected.append(place)
-            seen.add(stop.stop_id)
 
-    count("eligible_stops", len(selected))
-    enrichments = {}
-    if selected:
-        # This batch owns the client. The service initializes the cache and
-        # leaves the client open for its caller to close.
-        try:
-            with timed("trip.ai.client_setup"):
-                client = AsyncClient()
-        except OSError as exc:
-            logger.warning("Wikidata client initialization failed (%s).", type(exc).__name__)
+def _resolve_snapshot(reference: str) -> tuple[ExplanationStore, StoredTripExplanationContext | None]:
+    store = _open_store()
+    return store, store.lookup(reference, now=datetime.now(timezone.utc))
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError):
+    if request.url.path == "/api/trip/explanation":
+        # FastAPI's default detail includes rejected input values.
+        invalid = TripExplanationResponse(status="invalid", reason="context_invalid")
+        return JSONResponse(invalid.model_dump(), status_code=422, headers={"Cache-Control": "no-store"})
+    return await request_validation_exception_handler(request, exc)
+
+
+@app.post("/api/trip/explanation", response_model=TripExplanationResponse,
+          responses={code: {"model": TripExplanationResponse} for code in (404, 422, 429, 503)})
+async def explain_trip(request: TripExplanationRequest, response: Response) -> TripExplanationResponse:
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        with timed("trip.context_lookup") as timing:
+            store, snapshot = await asyncio.to_thread(_resolve_snapshot, request.explanation_context_id)
+            timing["found"] = snapshot is not None
+    except (ExplanationStoreUnavailable, OSError, sqlite3.Error, ValueError):
+        outcome = TripExplanationResponse(status="unavailable", reason="storage_unavailable")
+    else:
+        if snapshot is None:
+            outcome = TripExplanationResponse(status="invalid", reason="context_unavailable")
         else:
-            with ExitStack() as timers:
-                async with client:
-                    try:
-                        with timed("trip.ai.batch") as batch:
-                            enrichments = await enrich_selected_places(selected, client)
-                            batch["unavailable"] = sum(
-                                record.status == "unavailable" for record in enrichments.values()
-                            )
-                    finally:
-                        # Start immediately before __aexit__, including on cancellation.
-                        timers.enter_context(timed("trip.ai.client_close", pending_error=sys.exc_info()[1]))
-
-    context = TripExplanationContext(
-        origin=request.origin,
-        destination=request.destination,
-        route_distance_km=response_payload.route.distance_km,
-        route_duration_minutes=response_payload.route.duration_minutes,
-        itinerary=response_payload.itinerary,
-        fuel_stops=response_payload.fuel_analysis.recommended_stops,
-        planning_warnings=[
-            *response_payload.warnings,
-            *response_payload.fuel_analysis.warnings,
-        ],
-        place_enrichments=enrichments,
-    )
-    graph = build_itinerary_explanation_graph(model)
-    try:
-        with timed("trip.ai.graph"):
-            state = await graph.ainvoke({"context": context})
-        try:
-            explanation = TripExplanationResult.model_validate(state["result"])
-        except ValidationError as exc:
-            # Only this Pydantic result boundary is expected model validation.
-            raise ExplanationValidationError(
-                "Explanation graph returned invalid structured output."
-            ) from exc
-        return response_payload.model_copy(update={"ai_explanation": explanation})
-    except (ExplanationProviderError, ExplanationValidationError) as exc:
-        # Provider exception text can include sensitive request details; only log its type.
-        logger.warning(
-            "Optional AI explanation failed; deterministic response retained "
-            "(error_type=%s).",
-            type(exc).__name__,
-        )
-        return response_payload
+            with timed("trip.ai") as timing:
+                outcome = await generate_trip_explanation(snapshot, store)
+                timing.update(outcome=outcome.status, reason=outcome.reason)
+    response.status_code = {
+        "cached": 200, "generated": 200, "rate_limited": 429,
+        "unavailable": 503, "invalid": 404,
+    }[outcome.status]
+    return outcome
 
 
 async def _plan_trip(request: TripPlanRequest):

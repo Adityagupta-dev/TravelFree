@@ -7,6 +7,8 @@ from app.schemas import (
     ItineraryResult,
     ItineraryStop,
     PlaceResult,
+    TripExplanationRequest,
+    TripExplanationResponse,
     TripPlanRequest,
     TripPlanResponse,
     VehicleInput,
@@ -250,3 +252,49 @@ def test_fuel_analysis_metrics_reject_invalid_non_negative_numbers(field, value)
     data[field] = value
     with pytest.raises(ValidationError):
         FuelAnalysis.model_validate(data)
+
+
+@pytest.mark.parametrize("reference", ["", "x" * 42, "x" * 44, "x" * 42 + "/", 123])
+def test_invalid_explanation_reference(reference):
+    with pytest.raises(ValidationError):
+        TripExplanationRequest(explanation_context_id=reference)
+
+
+@pytest.mark.parametrize("field", ["itinerary", "fuel_stops", "place_enrichments", "prompt", "model"])
+def test_explanation_request_only_accepts_reference(field):
+    with pytest.raises(ValidationError):
+        TripExplanationRequest.model_validate({"explanation_context_id": "a" * 43, field: {}})
+
+
+@pytest.mark.parametrize("status", ["cached", "generated"])
+def test_successful_explanation_response(status):
+    result = TripExplanationResponse(status=status, ai_explanation={"summary": "A coastal trip."})
+    assert result.ai_explanation.summary == "A coastal trip."
+    assert result.reason is None and result.retry_after_seconds is None
+
+
+@pytest.mark.parametrize("status,reason,retry", [
+    ("invalid", "context_invalid", None),
+    ("unavailable", "provider_timeout", None),
+    ("rate_limited", "daily_budget_exhausted", 600),
+])
+def test_failed_explanation_response(status, reason, retry):
+    result = TripExplanationResponse(status=status, reason=reason, retry_after_seconds=retry)
+    assert result.ai_explanation is None
+
+
+@pytest.mark.parametrize("data", [
+    {"status": "generated"},
+    {"status": "cached", "ai_explanation": {"summary": "  "}},
+    {"status": "generated", "ai_explanation": {"summary": "Trip"}, "reason": "provider_error"},
+    {"status": "cached", "ai_explanation": {"summary": "Trip"}, "retry_after_seconds": 1},
+    {"status": "unavailable", "reason": "provider_error", "ai_explanation": {"summary": "Trip"}},
+    {"status": "unavailable"},
+    {"status": "invalid", "reason": "provider_timeout"},
+    {"status": "invalid", "reason": "context_invalid", "retry_after_seconds": 1},
+    {"status": "rate_limited", "reason": "provider_rate_limited", "retry_after_seconds": -1},
+    {"status": "rate_limited", "reason": "provider_rate_limited", "retry_after_seconds": True},
+])
+def test_inconsistent_explanation_response_rejected(data):
+    with pytest.raises(ValidationError):
+        TripExplanationResponse.model_validate(data)

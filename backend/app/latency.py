@@ -47,13 +47,13 @@ class TripLatencyMiddleware:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send):
         if (scope["type"] != "http" or scope["method"] != "POST"
-                or scope["path"] != "/api/trip/plan"):
+                or scope["path"] not in {"/api/trip/plan", "/api/trip/explanation"}):
             return await self.app(scope, receive, send)
 
         token = _request.set(dict(request_id=uuid4().hex, eligible_stops=0, cache_hits=0,
                                   cache_misses=0, cache_bypasses=0, http_attempts=0))
         try:
-            with timed("trip") as fields:
+            with timed("trip", operation=scope["path"].rsplit("/", 1)[-1]) as fields:
                 async def record_status(message):
                     if message["type"] == "http.response.start":
                         fields["status"] = message["status"]
