@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef } from 'react'
 import type { RefObject } from 'react'
-import 'leaflet.markercluster'
+// Load the type augmentation only. react-leaflet-cluster initializes Leaflet before the plugin.
+import type {} from 'leaflet.markercluster'
 import type { LatLngBoundsExpression, LatLngExpression, Marker as LeafletMarker,
   MarkerClusterGroup as LeafletMarkerClusterGroup } from 'leaflet'
 import MarkerClusterGroup from 'react-leaflet-cluster'
