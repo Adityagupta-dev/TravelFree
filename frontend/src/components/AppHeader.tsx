@@ -1,7 +1,7 @@
 export default function AppHeader() {
   return (
-    <header className="border-b border-[#d9dfd4] bg-white">
-      <div className="mx-auto flex max-w-6xl items-center gap-3 px-5 py-4 sm:px-8">
+    <header className="shrink-0 border-b border-[#d9dfd4] bg-white">
+      <div className="flex items-center gap-3 px-4 py-2 sm:px-6">
         <span className="flex size-10 items-center justify-center rounded-xl bg-[#153c38] text-[#d7edaa]" aria-hidden="true">
           <svg viewBox="0 0 32 32" fill="none" className="size-7" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
             <path d="M9 24c0-6 14-7 14-14 0-3-3-5-7-5" />

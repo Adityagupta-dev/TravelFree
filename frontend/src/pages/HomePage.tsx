@@ -1,14 +1,83 @@
+import { useRef, useState } from 'react'
 import TripPlannerForm from '../components/TripPlannerForm'
+import TripResultsPanel from '../components/TripResultsPanel'
+import { planTrip } from '../services/tripService'
+import type { PlaceCategory, TripPlanResponse } from '../types/api'
+import type { TripFormData } from '../types/trip'
+
+const allCategoriesVisible: Record<PlaceCategory, boolean> = {
+  fuel: true,
+  restaurant: true,
+  cafe: true,
+  viewpoint: true,
+  historical_attraction: true,
+  natural_attraction: true,
+  tourist_attraction: true,
+}
+
+interface PlannedTrip {
+  details: TripFormData
+  response: TripPlanResponse
+}
 
 export default function HomePage() {
+  const [plannedTrip, setPlannedTrip] = useState<PlannedTrip | null>(null)
+  const [requestError, setRequestError] = useState<string | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [selectedPlaceId, setSelectedPlaceId] = useState<string | null>(null)
+  const [visibleCategories, setVisibleCategories] = useState({ ...allCategoriesVisible })
+  const requestInFlight = useRef(false)
+  const trip = plannedTrip?.response
+
+  function clearResults() {
+    setPlannedTrip(null)
+    setRequestError(null)
+    setSelectedPlaceId(null)
+  }
+
+  async function handleSubmit(details: TripFormData) {
+    if (requestInFlight.current) return
+    requestInFlight.current = true
+    setLoading(true)
+    clearResults()
+    setVisibleCategories({ ...allCategoriesVisible })
+    try {
+      const response = await planTrip(details)
+      setPlannedTrip({ details, response })
+    } catch (error) {
+      setRequestError(error instanceof Error ? error.message : 'Trip planning failed. Please try again.')
+    } finally {
+      requestInFlight.current = false
+      setLoading(false)
+    }
+  }
+
+  function selectItineraryStop(stopId: string) {
+    const stop = trip?.itinerary.stops.find((candidate) => candidate.stop_id === stopId)
+    if (stop && !visibleCategories[stop.category]) {
+      setVisibleCategories((current) => ({ ...current, [stop.category]: true }))
+    }
+    setSelectedPlaceId(stopId)
+  }
+
   return (
-    <main className="mx-auto max-w-4xl px-5 py-10 sm:px-8 sm:py-14">
-      <div className="mb-7">
-        <p className="text-xs font-semibold tracking-[0.18em] text-[#52715e] uppercase">Road trip planning</p>
-        <h1 className="mt-3 text-4xl font-bold tracking-tight sm:text-5xl">Plan your next drive</h1>
-        <p className="mt-3 text-base leading-7 text-[#50655e]">Enter your trip and vehicle details to prepare your road trip plan.</p>
+    <main className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 px-4 py-3 sm:px-6">
+      <h1 className="sr-only">Plan your next drive</h1>
+      <div className="shrink-0 rounded-xl border border-[#d9dfd4] bg-white p-3 shadow-sm lg:max-h-[45dvh] lg:overflow-y-auto">
+        <TripPlannerForm loading={loading} onEdit={clearResults} onSubmit={handleSubmit} />
+        {requestError && <p role="alert" className="mt-2 text-sm wrap-anywhere text-red-700">{requestError}</p>}
       </div>
-      <TripPlannerForm />
+      <TripResultsPanel
+        trip={trip}
+        loading={loading}
+        visibleCategories={visibleCategories}
+        onCategoryVisibilityChange={(category, visible) => {
+          setVisibleCategories((current) => ({ ...current, [category]: visible }))
+        }}
+        selectedPlaceId={selectedPlaceId}
+        onSelectedPlaceChange={setSelectedPlaceId}
+        onSelectStop={selectItineraryStop}
+      />
     </main>
   )
 }

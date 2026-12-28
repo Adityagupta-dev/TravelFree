@@ -1,0 +1,240 @@
+import { useMemo, useState } from 'react'
+import type { PlaceCategory, TripPlanResponse } from '../types/api'
+import FuelPanel from './FuelPanel'
+import ItineraryPanel from './ItineraryPanel'
+import PlacesExplorer from './PlacesExplorer'
+import type { ExplorerEntry } from './PlacesExplorer'
+import { placeCategoryLabels, placeCategoryOrder } from './placeCategories'
+import { prepareTripMapData } from './tripMapData'
+import TripMap from './TripMap'
+
+const views = ['Itinerary', 'Fuel', 'Places'] as const
+type View = typeof views[number]
+
+interface TripResultsPanelProps {
+  trip?: TripPlanResponse
+  loading: boolean
+  visibleCategories: Record<PlaceCategory, boolean>
+  onCategoryVisibilityChange: (category: PlaceCategory, visible: boolean) => void
+  selectedPlaceId: string | null
+  onSelectedPlaceChange: (stopId: string | null) => void
+  onSelectStop: (stopId: string) => void
+}
+
+export default function TripResultsPanel({
+  trip,
+  loading,
+  visibleCategories,
+  onCategoryVisibilityChange,
+  selectedPlaceId,
+  onSelectedPlaceChange,
+  onSelectStop,
+}: TripResultsPanelProps) {
+  const data = useMemo(() => trip && prepareTripMapData(trip), [trip])
+
+  const [activeView, setActiveView] = useState<View>('Itinerary')
+  // HomePage clears the previous trip on edits and before each request.
+  if (!trip && activeView !== 'Itinerary') setActiveView('Itinerary')
+
+  function selectMarker(stopId: string | null) {
+    if (stopId !== null && trip) {
+      if (data?.mappedFuelStops.some(({ station }) => station.stop_id === stopId)) {
+        setActiveView('Fuel')
+      } else if (trip.itinerary.stops.some((stop) => stop.stop_id === stopId)) {
+        setActiveView('Itinerary')
+      } else {
+        setActiveView('Places')
+      }
+    }
+    onSelectedPlaceChange(stopId)
+  }
+
+  function selectExplorerEntry(entry: ExplorerEntry) {
+    if (!visibleCategories[entry.category]) {
+      onCategoryVisibilityChange(entry.category, true)
+    }
+    onSelectedPlaceChange(entry.stopId)
+  }
+
+  function toggleCategory(category: PlaceCategory) {
+    const becomingVisible = !visibleCategories[category]
+    onCategoryVisibilityChange(category, becomingVisible)
+    if (!becomingVisible && data?.explorerEntries.some((entry) =>
+      entry.stopId === selectedPlaceId && entry.category === category)) {
+      onSelectedPlaceChange(null)
+    }
+  }
+
+  return (
+    <div className="grid min-h-0 min-w-0 flex-1 grid-cols-1 gap-4 text-sm text-[#50655e] lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)] lg:grid-rows-1">
+      <div className="flex min-h-0 min-w-0 flex-col">
+        {data && (
+          <div
+            role="group"
+            aria-label="Place category filters"
+            className="mb-2 flex w-full min-w-0 shrink-0 flex-nowrap gap-1.5 overflow-x-auto overscroll-x-contain scroll-px-1 p-1 [scrollbar-color:#8ba68e_transparent] [scrollbar-width:thin]"
+          >
+            {placeCategoryOrder.map((category) => {
+              const isActive = visibleCategories[category]
+              return (
+                <button
+                  key={category}
+                  type="button"
+                  aria-pressed={isActive}
+                  onClick={() => toggleCategory(category)}
+                  className={`min-h-10 shrink-0 rounded-full border px-2.5 py-1 text-sm font-medium whitespace-nowrap transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#153c38] lg:min-h-8 ${isActive ? 'border-[#153c38] bg-[#153c38] text-white' : 'border-[#cbd5c9] bg-white text-[#50655e]'}`}
+                >
+                  {placeCategoryLabels[category]}{' '}
+                  <span className={isActive ? 'text-[#d7edaa]' : 'text-[#193b36]'}>
+                    ({data.placeCounts[category]})
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+        )}
+        <TripMap
+          geometry={trip?.route.geometry}
+          mappedFuelStops={data?.mappedFuelStops ?? []}
+          mappedPlaces={data?.mappedPlaces ?? []}
+          visibleCategories={visibleCategories}
+          selectedPlaceId={selectedPlaceId}
+          onSelectedPlaceChange={selectMarker}
+        />
+      </div>
+      <section
+        aria-label="Trip results"
+        className="flex min-h-0 min-w-0 flex-col rounded-xl border border-[#d9dfd4] bg-white p-4 wrap-anywhere"
+      >
+        <div role="status" className="shrink-0 lg:max-h-[45%] lg:overflow-y-auto">
+          {trip ? (
+            <RouteOverview trip={trip} />
+          ) : (
+            <p>{loading ? 'Planning your trip…' : 'Plan a trip to see your route, fuel stops and itinerary.'}</p>
+          )}
+        </div>
+        {trip && data && (
+          <>
+            <ResultTabs activeView={activeView} onChange={setActiveView} />
+            <div
+              key={activeView}
+              role="tabpanel"
+              id="trip-view"
+              aria-labelledby={`trip-tab-${activeView}`}
+              tabIndex={0}
+              className="mt-4 min-h-0 min-w-0 px-1 pb-1 lg:overflow-y-auto"
+            >
+              {activeView === 'Itinerary' && (
+                <ItineraryPanel
+                  itinerary={trip.itinerary}
+                  aiExplanation={trip.ai_explanation}
+                  selectedStopId={selectedPlaceId}
+                  onSelectStop={onSelectStop}
+                />
+              )}
+              {activeView === 'Fuel' && (
+                <FuelPanel
+                  analysis={trip.fuel_analysis}
+                  selectedPlaceId={selectedPlaceId}
+                  onSelect={(stopId) => {
+                    if (!visibleCategories.fuel) onCategoryVisibilityChange('fuel', true)
+                    onSelectedPlaceChange(stopId)
+                  }}
+                />
+              )}
+              {activeView === 'Places' && (
+                <PlacesExplorer
+                  entries={data.explorerEntries}
+                  visibleCategories={visibleCategories}
+                  selectedPlaceId={selectedPlaceId}
+                  onSelect={selectExplorerEntry}
+                />
+              )}
+            </div>
+          </>
+        )}
+      </section>
+    </div>
+  )
+}
+
+function ResultTabs({ activeView, onChange }: { activeView: View; onChange: (view: View) => void }) {
+  return (
+    <div role="tablist" aria-label="Trip views" className="mt-3 grid shrink-0 grid-cols-3 rounded-xl bg-[#edf3ed] p-1">
+      {views.map((view, index) => (
+        <button
+          key={view}
+          type="button"
+          role="tab"
+          id={`trip-tab-${view}`}
+          aria-selected={activeView === view}
+          aria-controls="trip-view"
+          tabIndex={activeView === view ? 0 : -1}
+          onClick={() => onChange(view)}
+          onKeyDown={(event) => {
+            let next: number
+            switch (event.key) {
+              case 'ArrowLeft': next = (index + views.length - 1) % views.length; break
+              case 'ArrowRight': next = (index + 1) % views.length; break
+              case 'Home': next = 0; break
+              case 'End': next = views.length - 1; break
+              default: return
+            }
+            event.preventDefault()
+            onChange(views[next])
+            document.getElementById(`trip-tab-${views[next]}`)?.focus()
+          }}
+          className={`rounded-lg py-2 font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#153c38] ${activeView === view ? 'bg-[#153c38] text-white' : 'text-[#193b36] hover:bg-[#dce9dc]'}`}
+        >
+          {view}
+        </button>
+      ))}
+    </div>
+  )
+}
+
+function RouteOverview({ trip }: { trip: TripPlanResponse }) {
+  // The API also includes a general fuel-estimate disclaimer in top-level warnings.
+  const fuelWarnings = [...new Set([
+    ...trip.fuel_analysis.warnings,
+    ...trip.warnings.filter((warning) =>
+      warning !== 'Fuel figures are estimates; actual mileage varies with conditions.' &&
+      !(trip.places_discovery_status === 'unavailable' &&
+        warning === 'Place discovery is unavailable. Fuel-stop recommendations cannot be established from mapped stations. Verify fuel availability before travelling.'),
+    ),
+  ])]
+
+  return (
+    <>
+      <h2 className="text-base font-bold text-[#193b36]">
+        {trip.places_discovery_status === 'unavailable'
+          ? 'Route ready'
+          : fuelWarnings.length > 0 ? 'Trip plan has limitations' : 'Trip plan ready'}
+      </h2>
+      <p className="mt-1 tabular-nums">
+        {trip.route.distance_km.toFixed(1)} km · {Math.round(trip.route.duration_minutes)} min
+        {trip.places_discovery_status === 'available' && (
+          <> · {trip.fuel_analysis.recommended_stops.length} recommended fuel stops</>
+        )}
+      </p>
+      {trip.places_discovery_status === 'available'
+        && trip.places.length === 0
+        && trip.itinerary.stops.length === 0 && (
+        <p className="mt-2 text-sm text-[#50655e]">
+          Place discovery completed, but no mapped places were found for this route.
+        </p>
+      )}
+      {trip.places_discovery_status === 'unavailable' && (
+        <p role="alert" className="mt-2 rounded-md border-l-4 border-amber-500 bg-amber-50 px-3 py-2 text-[13px] leading-5 text-amber-950">
+          Place discovery is unavailable. Fuel-stop recommendations cannot be established from mapped stations.
+          Verify fuel availability before travelling.
+        </p>
+      )}
+      {fuelWarnings.length > 0 && (
+        <ul className="mt-2 list-disc space-y-1 rounded-md border-l-4 border-amber-500 bg-amber-50 py-2 pr-3 pl-6 text-[13px] leading-5 text-amber-950 marker:text-amber-700">
+          {fuelWarnings.map((warning) => <li key={warning}>{warning}</li>)}
+        </ul>
+      )}
+    </>
+  )
+}
