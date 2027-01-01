@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from contextlib import contextmanager
 import logging
 import math
+from types import MappingProxyType
 from time import perf_counter
 
 from app.fuel import (
@@ -31,6 +32,7 @@ from app.geo import (
     route_progress_km,
 )
 from app.place_discovery import LocalPlacesCoverageError, LocalPlacesUnavailableError, discover_places
+from app.plan_validation import PlanningEvidence, capture_identity, distinct_places, validate_plan
 from app.performance import measure_stage
 from app.places import OSMPlace, OverpassUnavailableError
 from app.routing import (
@@ -42,7 +44,7 @@ from app.routing import (
     get_route_table,
     resolve_location,
 )
-from app.schemas import ItineraryResult, PlacesDiscoveryStatus, TripPlanRequest
+from app.schemas import ItineraryResult, ItineraryStatus, PlacesDiscoveryStatus, PlanValidationStatus, TripPlanRequest
 
 
 MAX_FUEL_STATION_CANDIDATES = 10
@@ -78,6 +80,8 @@ class TripPlanningResult:
     evaluated_station_ids: tuple[str, ...]
     places_discovery_status: PlacesDiscoveryStatus = "available"
     itinerary: ItineraryResult = field(default_factory=ItineraryResult)
+    validation_status: PlanValidationStatus = "invalid"
+    itinerary_status: ItineraryStatus = "unavailable"
 
 
 def _coordinate_from_waypoint(route: dict, index: int) -> tuple[float, float] | None:
@@ -269,13 +273,20 @@ async def _run_trip_planning(
 ) -> TripPlanningResult:
     """Discover route candidates, measure bounded OSRM legs, and plan fuel stops.
 
-    Candidate evaluation is capped at ten stations. Pairwise OSRM measurements
-    are limited to adjacent selected stations (at most nine); if planning needs
-    a non-adjacent pair, the pure planner reports that missing measurement.
+    Up to ten stations are measured, retaining all available directed forward pairs.
     """
     with _timed_stage("original_route_retrieval", osrm_requests=1), measure_stage("original_route_retrieval"):
         request_counts["original_route"] += 1
         route = await get_route(request.origin, request.destination)
+    vehicle = request.vehicle
+    with measure_stage("fuel_planner_execution"):
+        fuel_calculation = calculate_fuel(
+            distance_km=route["distance_km"],
+            mileage_kmpl=vehicle.mileage_kmpl,
+            tank_capacity_l=vehicle.tank_capacity_l,
+            current_fuel_l=vehicle.current_fuel_l,
+            reserve_fraction=request.preferences.reserve_fraction,
+        )
     geometry = route["geometry"]
     origin = _coordinate_from_waypoint(route, 0)
     destination = _coordinate_from_waypoint(route, 1)
@@ -294,7 +305,7 @@ async def _run_trip_planning(
         try:
             places = await discover_places(geometry)
         except (LocalPlacesUnavailableError, OverpassUnavailableError) as exc:
-            logger.warning("Place discovery unavailable: %s", exc)
+            logger.warning("Place discovery unavailable: %s", type(exc).__name__)
             places = []
             discovery_status = "unavailable"
             discovery_warnings.append(
@@ -323,15 +334,32 @@ async def _run_trip_planning(
         output_corridors=1,
     ):
         corridor = create_route_corridor(projected_route)
+    places, conflicts = distinct_places(places)
+    if conflicts:
+        discovery_warnings.append(f"Excluded {len(conflicts)} conflicting OSM identities.")
     corridor_places = filter_places_near_route(places, corridor)
     itinerary_candidates = build_itinerary_shortlist(
         corridor_places, geometry, limit=MAX_ITINERARY_SHORTLIST
     )
+    fuel_type = vehicle.fuel_type.strip().casefold()
+    with measure_stage("fuel_candidate_preparation"):
+        selected = []
+        if fuel_type in SUPPORTED_FUEL_TYPES:
+            selected = _select_distributed_stations(
+                corridor_places, projected_route, fuel_type=fuel_type,
+            )
+
+    # Freeze identity before handing shortlisted records to either final selector.
+    originals = {c.place.stop_id: capture_identity(c.place) for c in itinerary_candidates}
+    originals.update({station.stop_id: capture_identity(station) for station, _ in selected})
+    measured_itinerary_candidates = []
     itinerary_warnings: list[str] = []
     itinerary = ItineraryResult(
         summary="No non-fuel itinerary stops were selected from available corridor places."
     )
+    itinerary_status: ItineraryStatus = "no_candidates" if discovery_status == "available" else "unavailable"
     if itinerary_candidates:
+        itinerary_status = "unavailable"
         itinerary_coordinates = [origin]
         itinerary_coordinates.extend(
             (candidate.place.longitude, candidate.place.latitude)
@@ -361,16 +389,18 @@ async def _run_trip_planning(
             )
             itinerary_warnings.extend(table_warnings)
             itinerary, over_limit_count = build_measured_itinerary(
-                measured_itinerary_candidates,
+                list(measured_itinerary_candidates),
                 request.preferences.max_detour_minutes,
             )
+            if measured_itinerary_candidates:
+                itinerary_status = "no_eligible_stops"
             if over_limit_count:
                 itinerary_warnings.append(
                     f"{over_limit_count} itinerary candidate(s) exceeded the "
                     f"{request.preferences.max_detour_minutes:g}-minute individual detour limit."
                 )
         except RoutingError as exc:
-            logger.warning("Itinerary detour validation unavailable: %s", exc)
+            logger.warning("Itinerary detour validation unavailable: %s", type(exc).__name__)
             itinerary = ItineraryResult(
                 summary=(
                     "No itinerary stops were detour-validated because the OSRM Table "
@@ -378,17 +408,8 @@ async def _run_trip_planning(
                 )
             )
             itinerary_warnings.append(
-                f"Itinerary detours could not be validated with OSRM Table: {exc}"
+                "Itinerary detours could not be validated with OSRM Table."
             )
-    vehicle = request.vehicle
-    fuel_type = vehicle.fuel_type.strip().casefold()
-    with measure_stage("fuel_candidate_preparation"):
-        selected = []
-        if fuel_type in SUPPORTED_FUEL_TYPES:
-            selected = _select_distributed_stations(
-                corridor_places, projected_route, fuel_type=fuel_type,
-            )
-
     measured: list[tuple[OSMPlace, float, int, float, float, float, float]] = []
     candidate_warnings: list[str] = []
     table = None
@@ -412,9 +433,9 @@ async def _run_trip_planning(
                     source_indices,
                     destination_indices,
                 )
-        except RoutingError as exc:
+        except RoutingError:
             candidate_warnings.extend(
-                f"Could not evaluate fuel station {station.stop_id} using OSRM Table: {exc}"
+                f"Could not evaluate fuel station {station.stop_id} because the OSRM Table service was unavailable."
                 for station, _ in selected
             )
 
@@ -508,6 +529,15 @@ async def _run_trip_planning(
                         continue
                     pairwise[(earlier_station.stop_id, later_station.stop_id)] = distance
 
+    evidence = PlanningEvidence(
+        request=request.model_copy(deep=True),
+        route=MappingProxyType({"distance_km": route["distance_km"]}),
+        originals=MappingProxyType(originals),
+        corridor_ids=frozenset(p.stop_id for p in corridor_places),
+        fuel=MappingProxyType({c.station.stop_id: c for c in candidates}),
+        legs=MappingProxyType(pairwise.copy()),
+        visits=MappingProxyType({c.place.stop_id: c for c in measured_itinerary_candidates}),
+    )
     with measure_stage("fuel_planner_execution"), _timed_stage("fuel_planner_execution", osrm_requests=0):
         if fuel_type in SUPPORTED_FUEL_TYPES:
             fuel_plan = plan_fuel_stops(
@@ -522,22 +552,23 @@ async def _run_trip_planning(
             )
         else:
             # The response contract still requires the baseline litre fields below.
-            fuel_plan = SequentialFuelPlan((), (UNSUPPORTED_FUEL_WARNING,))
-    with measure_stage("fuel_planner_execution"):
-        fuel_calculation = calculate_fuel(
-            distance_km=route["distance_km"],
-            mileage_kmpl=vehicle.mileage_kmpl,
-            tank_capacity_l=vehicle.tank_capacity_l,
-            current_fuel_l=vehicle.current_fuel_l,
-            reserve_fraction=request.preferences.reserve_fraction,
-        )
+            fuel_plan = SequentialFuelPlan((), (UNSUPPORTED_FUEL_WARNING,), "unsupported")
+    proposed_visits = bool(itinerary.stops)
+    fuel_plan, itinerary, validation_status, issues = validate_plan(evidence, fuel_plan, itinerary)
+    if itinerary.stops:
+        itinerary_status = "selected"
+    elif proposed_visits:
+        # A rejected selection is different from a measured shortlist over the detour limit.
+        itinerary_status = "unavailable"
     return TripPlanningResult(
+        validation_status=validation_status,
+        itinerary_status=itinerary_status,
         route=route,
         places=tuple(places),
         fuel_calculation=fuel_calculation,
         fuel_plan=fuel_plan,
         warnings=tuple(
-            discovery_warnings + itinerary_warnings + candidate_warnings + pair_warnings
+            discovery_warnings + itinerary_warnings + candidate_warnings + pair_warnings + issues
         ),
         evaluated_station_ids=tuple(item[0].stop_id for item in measured),
         places_discovery_status=discovery_status,

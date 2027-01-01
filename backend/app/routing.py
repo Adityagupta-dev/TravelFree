@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 import httpx
 
+from app.geo import validate_coordinate as _validate_coordinate, validate_route_geometry
+
 
 logger = logging.getLogger(__name__)
 
@@ -106,14 +108,16 @@ async def get_route(origin: str, destination: str) -> dict:
             f"OSRM route service is unavailable (HTTP {exc.response.status_code})."
         ) from exc
     except httpx.RequestError as exc:
-        logger.warning("OSRM request failed (%s): %s", type(exc).__name__, exc)
+        logger.warning("OSRM request failed (%s)", type(exc).__name__)
         raise RoutingUnavailableError(
-            f"OSRM route service is unavailable ({type(exc).__name__}): {exc}"
+            f"OSRM route service is unavailable ({type(exc).__name__})."
         ) from exc
 
     try:
         payload = response.json()
         route = payload["routes"][0]
+        if any(type(route[k]) not in (float, int) for k in ("distance", "duration")):
+            raise ValueError("Expected numeric route measurements")
         distance_m = float(route["distance"])
         duration_s = float(route["duration"])
         geometry = route["geometry"]
@@ -125,9 +129,8 @@ async def get_route(origin: str, destination: str) -> dict:
             or geometry.get("type") != "LineString"
         ):
             raise ValueError("invalid route values or geometry")
-        if not geometry.get("coordinates"):
-            raise ValueError("empty route geometry")
-    except (ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
+        validate_route_geometry(geometry)
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError) as exc:
         raise RoutingMalformedResponseError("OSRM returned a malformed route response.") from exc
 
     return {
@@ -139,25 +142,6 @@ async def get_route(origin: str, destination: str) -> dict:
         # undeclared field, so the public endpoint response shape is unchanged.
         "waypoints": payload.get("waypoints"),
     }
-
-
-def _validate_coordinate(name: str, coordinate: tuple[float, float]) -> tuple[float, float]:
-    """Validate and return one OSRM longitude/latitude coordinate pair."""
-    if not isinstance(coordinate, (tuple, list)) or len(coordinate) != 2:
-        raise ValueError(f"{name} must contain longitude and latitude")
-
-    longitude, latitude = coordinate
-    for value, axis in ((longitude, "longitude"), (latitude, "latitude")):
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ValueError(f"{name} {axis} must be numeric")
-        if isinstance(value, float) and not math.isfinite(value):
-            raise ValueError(f"{name} {axis} must be finite")
-
-    if not -180 <= longitude <= 180:
-        raise ValueError(f"{name} longitude must be between -180 and 180")
-    if not -90 <= latitude <= 90:
-        raise ValueError(f"{name} latitude must be between -90 and 90")
-    return float(longitude), float(latitude)
 
 
 def _parse_waypoint(waypoint: dict, name: str) -> tuple[tuple[float, float], float]:
@@ -331,9 +315,9 @@ async def get_route_table(
             f"OSRM Table service is unavailable (HTTP {exc.response.status_code})."
         ) from exc
     except httpx.RequestError as exc:
-        logger.warning("OSRM Table request failed (%s): %s", type(exc).__name__, exc)
+        logger.warning("OSRM Table request failed (%s)", type(exc).__name__)
         raise RoutingUnavailableError(
-            f"OSRM Table service is unavailable ({type(exc).__name__}): {exc}"
+            f"OSRM Table service is unavailable ({type(exc).__name__})."
         ) from exc
 
     try:
@@ -405,9 +389,9 @@ async def get_route_distance_via_stop(
             f"OSRM route service is unavailable (HTTP {exc.response.status_code})."
         ) from exc
     except httpx.RequestError as exc:
-        logger.warning("OSRM request failed (%s): %s", type(exc).__name__, exc)
+        logger.warning("OSRM request failed (%s)", type(exc).__name__)
         raise RoutingUnavailableError(
-            f"OSRM route service is unavailable ({type(exc).__name__}): {exc}"
+            f"OSRM route service is unavailable ({type(exc).__name__})."
         ) from exc
 
     try:

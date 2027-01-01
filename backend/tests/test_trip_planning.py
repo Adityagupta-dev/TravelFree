@@ -4,7 +4,7 @@ import httpx
 import pytest
 
 from app import trip_planning
-from app.fuel import SequentialFuelPlan
+from app.fuel import plan_fuel_stops
 from app.places import OSMPlace, OverpassMalformedResponseError, OverpassUnavailableError
 from app.routing import RouteTableResult, RouteTableWaypoint, RoutingUnavailableError
 from app.schemas import TripPlanRequest
@@ -275,7 +275,7 @@ async def test_successful_orchestration_builds_candidates_and_measures_adjacent_
 
     def fake_planner(**kwargs):
         captured.update(kwargs)
-        return SequentialFuelPlan((), ())
+        return plan_fuel_stops(**kwargs)
 
     monkeypatch.setattr(trip_planning, "plan_fuel_stops", fake_planner)
     result = await trip_planning.plan_trip(request())
@@ -339,6 +339,8 @@ async def test_itinerary_uses_one_table_request_for_all_shortlist_candidates(mon
     assert destinations == [1, 2, 3]
     assert len(result.itinerary.stops) == 2
     assert all(stop.detour_distance_km is not None for stop in result.itinerary.stops)
+    assert result.itinerary_status == "selected"
+    assert result.validation_status == "valid"
     assert all(stop.detour_duration_seconds is not None for stop in result.itinerary.stops)
 
 
@@ -453,7 +455,7 @@ async def test_failed_candidate_is_skipped_and_remaining_candidates_reach_planne
 
     def fake_planner(**kwargs):
         captured.update(kwargs)
-        return SequentialFuelPlan((), ())
+        return plan_fuel_stops(**kwargs)
 
     monkeypatch.setattr(trip_planning, "plan_fuel_stops", fake_planner)
     result = await trip_planning.plan_trip(request())
@@ -484,7 +486,7 @@ async def test_all_candidate_evaluations_fail_returns_plan_with_warnings(monkeyp
 
     def fake_planner(**kwargs):
         captured.update(kwargs)
-        return SequentialFuelPlan((), ("no measured station",))
+        return plan_fuel_stops(**kwargs)
 
     monkeypatch.setattr(trip_planning, "plan_fuel_stops", fake_planner)
     result = await trip_planning.plan_trip(request())
@@ -494,7 +496,8 @@ async def test_all_candidate_evaluations_fail_returns_plan_with_warnings(monkeyp
     assert len(result.warnings) == 2
     assert any("node/1" in warning for warning in result.warnings)
     assert any("node/2" in warning for warning in result.warnings)
-    assert result.fuel_plan.warnings == ("no measured station",)
+    assert result.fuel_plan.status == "unavailable"
+    assert "No corridor-eligible" in result.fuel_plan.warnings[0]
 
 
 @pytest.mark.asyncio
@@ -509,7 +512,7 @@ async def test_table_provider_failure_preserves_per_station_warning_behavior(mon
 
     assert result.evaluated_station_ids == ()
     assert len(result.warnings) == 2
-    assert all("Table service unavailable" in warning for warning in result.warnings)
+    assert all("Table service was unavailable" in warning for warning in result.warnings)
     assert "node/1" in result.warnings[0]
     assert "node/2" in result.warnings[1]
 
@@ -537,6 +540,7 @@ async def test_overpass_unavailable_returns_partial_plan_without_station_table(
     trip_request.vehicle.current_fuel_l = current_fuel
     result = await trip_planning.plan_trip(trip_request)
     assert result.route == ROUTE
+    assert result.itinerary_status == "unavailable"
     assert result.places_discovery_status == "unavailable"
     assert result.places == ()
     assert result.evaluated_station_ids == ()
@@ -594,6 +598,7 @@ async def test_later_segment_failure_discards_partial_discovery_and_skips_table(
     assert len(requests) == 2
     assert result.route == ROUTE
     assert result.places == ()
+    assert result.itinerary_status == "unavailable"
     assert result.places_discovery_status == "unavailable"
     assert result.evaluated_station_ids == ()
     assert result.fuel_plan.recommendations == ()
@@ -728,7 +733,7 @@ async def test_failed_pair_measurement_is_omitted_and_reported_without_inventing
 
     def fake_planner(**kwargs):
         captured.update(kwargs)
-        return SequentialFuelPlan((), ("planner warning",))
+        return plan_fuel_stops(**kwargs)
 
     monkeypatch.setattr(trip_planning, "plan_fuel_stops", fake_planner)
     result = await trip_planning.plan_trip(request())
@@ -773,7 +778,7 @@ async def test_table_matrix_uses_correct_one_based_station_indices_and_one_reque
 
     def fake_planner(**kwargs):
         captured.update(kwargs)
-        return SequentialFuelPlan((), ())
+        return plan_fuel_stops(**kwargs)
 
     monkeypatch.setattr(trip_planning, "plan_fuel_stops", fake_planner)
     await trip_planning.plan_trip(request())
@@ -820,3 +825,71 @@ async def test_missing_original_waypoints_uses_resolved_location_coordinates(mon
     await trip_planning.plan_trip(request())
     assert captured["coordinates"][0] == (72.8777, 19.076)
     assert captured["coordinates"][-1] == (73.8278, 15.4909)
+
+
+@pytest.mark.asyncio
+async def test_conflicting_records_are_excluded_before_measurement(monkeypatch):
+    first = station(1, 0.2)
+    cafe = categorized_place(2, 0.4, "cafe")
+    await setup_mocks(monkeypatch, [first, cafe, station(1, 0.3), cafe])
+    result = await trip_planning.plan_trip(request())
+    assert result.places == (cafe,)
+    assert not result.evaluated_station_ids
+    assert any("conflicting OSM" in warning for warning in result.warnings)
+
+
+@pytest.mark.asyncio
+async def test_mutated_tags_remove_only_affected_visit(monkeypatch):
+    cafe = categorized_place(2, 0.4, "cafe")
+    await setup_mocks(monkeypatch, [station(1, 0.2), cafe])
+    original = trip_planning.build_measured_itinerary
+
+    def mutate(*args):
+        cafe.tags["cuisine"] = "invented"
+        return original(*args)
+
+    monkeypatch.setattr(trip_planning, "build_measured_itinerary", mutate)
+    trip = request()
+    trip.vehicle.current_fuel_l = 25
+    result = await trip_planning.plan_trip(trip)
+    assert result.fuel_plan.status == "complete"
+    assert result.itinerary_status == "unavailable"
+    assert result.validation_status == "repaired"
+    assert not result.itinerary.stops
+
+
+@pytest.mark.asyncio
+async def test_failed_fuel_recovery_preserves_repaired_visits(monkeypatch):
+    first = station(1, 0.2)
+    await setup_mocks(monkeypatch, [first, categorized_place(2, 0.4, "cafe")])
+    original = trip_planning.build_measured_itinerary
+
+    def duplicate(*args):
+        itinerary, count = original(*args)
+        itinerary.stops *= 2
+        return itinerary, count
+
+    def mutate(**kwargs):
+        first.tags["fuel:petrol"] = "yes"
+        return plan_fuel_stops(**kwargs)
+
+    monkeypatch.setattr(trip_planning, "build_measured_itinerary", duplicate)
+    monkeypatch.setattr(trip_planning, "plan_fuel_stops", mutate)
+    trip = request()
+    trip.vehicle.current_fuel_l = 25
+    result = await trip_planning.plan_trip(trip)
+    assert result.fuel_plan.status == "unavailable"
+    assert not result.fuel_plan.recommendations
+    assert result.validation_status == "invalid"
+    assert result.itinerary_status == "selected"
+    assert [stop.stop_id for stop in result.itinerary.stops] == ["node/2"]
+
+
+@pytest.mark.asyncio
+async def test_detour_threshold_is_distinct_from_rejected_selection(monkeypatch):
+    await setup_mocks(monkeypatch, [categorized_place(1, 0.4, "cafe")])
+    trip = request()
+    trip.preferences.max_detour_minutes = 1
+    result = await trip_planning.plan_trip(trip)
+    assert result.itinerary_status == "no_eligible_stops"
+    assert result.validation_status == "valid"

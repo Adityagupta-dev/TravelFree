@@ -16,8 +16,27 @@ from app.performance import measure_stage
 logger = logging.getLogger(__name__)
 
 
-def geojson_to_linestring(geometry: dict) -> LineString:
-    """Convert a GeoJSON LineString geometry to a Shapely LineString."""
+def validate_coordinate(name: str, coordinate: tuple[float, float] | list[float]) -> tuple[float, float]:
+    """Validate and return one OSRM longitude/latitude coordinate pair."""
+    if not isinstance(coordinate, (tuple, list)) or len(coordinate) != 2:
+        raise ValueError(f"{name} must contain longitude and latitude")
+
+    longitude, latitude = coordinate
+    for value, axis in ((longitude, "longitude"), (latitude, "latitude")):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{name} {axis} must be numeric")
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(f"{name} {axis} must be finite")
+
+    if not -180 <= longitude <= 180:
+        raise ValueError(f"{name} longitude must be between -180 and 180")
+    if not -90 <= latitude <= 90:
+        raise ValueError(f"{name} latitude must be between -90 and 90")
+    return float(longitude), float(latitude)
+
+
+def validate_route_geometry(geometry: dict) -> None:
+    """Reject malformed route data before discovery or projection."""
     if not isinstance(geometry, dict):
         raise ValueError("geometry must be a GeoJSON dictionary")
     if geometry.get("type") != "LineString":
@@ -31,8 +50,14 @@ def geojson_to_linestring(geometry: dict) -> LineString:
     if len(coordinates) < 2:
         raise ValueError("LineString must contain at least two coordinate pairs")
 
+    for pair in coordinates:
+        validate_coordinate("route position", pair)
+
+
+def geojson_to_linestring(geometry: dict) -> LineString:
+    validate_route_geometry(geometry)
     try:
-        return LineString(coordinates)
+        return LineString(geometry["coordinates"])
     except (TypeError, ValueError) as exc:
         raise ValueError("LineString coordinates are invalid") from exc
 

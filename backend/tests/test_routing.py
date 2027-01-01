@@ -566,3 +566,25 @@ async def test_get_route_table_rejects_invalid_coordinates_and_indices():
         await routing.get_route_table([(72.8, 19), (73.8, 15)], [True], [1])
     with pytest.raises(ValueError):
         await routing.get_route_table([(72.8, 19), (73.8, 15)], [0], [2])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pair", [
+    [], [1], [1, 2, 3], ["1", 2], [True, 2], [1, None], [181, 0], [-181, 0],
+    [0, 91], [0, -91], [float("inf"), 0], [0, float("nan")], [0, -float("inf")],
+])
+async def test_bad_interior_route_position_is_a_provider_error(monkeypatch, pair):
+    response = valid_response()
+    response.payload["routes"][0]["geometry"]["coordinates"].insert(1, pair)
+    monkeypatch.setattr(routing.httpx, "AsyncClient", lambda **kw: MockClient(response))
+    with pytest.raises(routing.RoutingMalformedResponseError):
+        await routing.get_route("Mumbai", "Panaji")
+
+
+@pytest.mark.asyncio
+async def test_network_error_details_are_private(monkeypatch, caplog):
+    error = httpx.ConnectError("private network information")
+    monkeypatch.setattr(routing.httpx, "AsyncClient", lambda **kw: MockClient(error=error))
+    with pytest.raises(routing.RoutingUnavailableError) as caught:
+        await routing.get_route("Mumbai", "Panaji")
+    assert "private network information" not in str(caught.value) + caplog.text

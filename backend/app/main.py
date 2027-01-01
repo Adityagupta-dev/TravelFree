@@ -15,6 +15,7 @@ from app.explanation_service import generate_trip_explanation
 from app.explanation_store import (
     ExplanationStore, ExplanationStoreUnavailable, StoredTripExplanationContext,
 )
+from app.fuel import FuelMeasurementError
 from app.places import OSMPlace, OverpassMalformedResponseError, OverpassUnavailableError
 from app.performance import TIMING_HEADER, collect_stage_timings, measure_stage
 from app.latency import TripLatencyMiddleware, timed
@@ -123,6 +124,10 @@ async def validation_error(request: Request, exc: RequestValidationError):
         # FastAPI's default detail includes rejected input values.
         invalid = TripExplanationResponse(status="invalid", reason="context_invalid")
         return JSONResponse(invalid.model_dump(), status_code=422, headers={"Cache-Control": "no-store"})
+    if request.url.path == "/api/trip/plan":
+        # Rejected NaN/Infinity inputs cannot themselves be serialized as JSON.
+        details = [{key: item[key] for key in ("loc", "msg", "type")} for item in exc.errors()]
+        return JSONResponse({"detail": details}, status_code=422)
     return await request_validation_exception_handler(request, exc)
 
 
@@ -153,16 +158,16 @@ async def explain_trip(request: TripExplanationRequest, response: Response) -> T
 async def _plan_trip(request: TripPlanRequest):
     try:
         result = await run_trip_planning(request)
-    except UnsupportedLocationError as exc:
+    except (UnsupportedLocationError, FuelMeasurementError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except RoutingUnavailableError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise HTTPException(status_code=503, detail="OSRM route service is unavailable.") from exc
     except RoutingMalformedResponseError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        raise HTTPException(status_code=502, detail="OSRM returned a malformed route response.") from exc
     except OverpassUnavailableError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise HTTPException(status_code=503, detail="Overpass service is unavailable.") from exc
     except OverpassMalformedResponseError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        raise HTTPException(status_code=502, detail="Overpass returned a malformed response.") from exc
 
     return result
 
@@ -204,7 +209,9 @@ def _build_trip_response(result) -> TripPlanResponse:
         ]
 
     fuel_warnings = []
-    if result.route["distance_km"] > fuel.safe_range_km:
+    # Replay already evaluated arrival against reserve. Comparing a rounded
+    # distance with a separately computed range can disagree at the boundary.
+    if result.fuel_plan.status in {"complete", "partial", "unavailable"}:
         fuel_warnings.append(
             "The destination route exceeds safe range on current fuel while preserving reserve."
         )
@@ -216,6 +223,10 @@ def _build_trip_response(result) -> TripPlanResponse:
     with measure_stage("response_model_assembly"):
         return TripPlanResponse(
             places_discovery_status=result.places_discovery_status,
+            fuel_plan_status=result.fuel_plan.status,
+            itinerary_status=result.itinerary_status,
+            validation_status=result.validation_status,
+            combined_route_status="not_assessed",
             route=RouteResult(
                 distance_km=result.route["distance_km"],
                 duration_minutes=result.route["duration_minutes"],

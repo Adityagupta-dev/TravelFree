@@ -37,9 +37,9 @@ ItineraryMetadataKey = Literal[
 class VehicleInput(BaseModel):
     type: str = "car"
     fuel_type: str = "petrol"
-    mileage_kmpl: float = Field(gt=0)
-    tank_capacity_l: float = Field(gt=0)
-    current_fuel_l: float = Field(ge=0)
+    mileage_kmpl: FiniteNumber = Field(gt=0)
+    tank_capacity_l: FiniteNumber = Field(gt=0)
+    current_fuel_l: FiniteNumber = Field(ge=0)
 
     @model_validator(mode="after")
     def current_fuel_within_tank(self):
@@ -49,8 +49,8 @@ class VehicleInput(BaseModel):
 
 
 class PreferencesInput(BaseModel):
-    reserve_fraction: float = Field(default=0.15, ge=0, lt=1)
-    max_detour_minutes: float = Field(default=15, gt=0)
+    reserve_fraction: FiniteNumber = Field(default=0.15, ge=0, lt=1)
+    max_detour_minutes: FiniteNumber = Field(default=15, gt=0)
     interests: list[str] = Field(default_factory=list)
 
 
@@ -90,7 +90,7 @@ class FuelStopResult(BaseModel):
     # Detour is a signed difference between two route measurements, so it can
     # legitimately be negative when OSRM snaps endpoints differently.
     detour_distance_km: FiniteNumber
-    detour_duration_seconds: NonNegativeNumber
+    detour_duration_seconds: FiniteNumber
     fuel_on_arrival_l: NonNegativeNumber
     refill_assumption: str
     reason: str
@@ -144,6 +144,7 @@ ExplanationContextId = Annotated[str, Field(
 ExplanationStatus = Literal["cached", "generated", "unavailable", "rate_limited", "invalid"]
 ExplanationReason = Literal[
     "disabled", "provider_not_configured", "provider_timeout", "provider_error",
+    "provider_authentication", "invalid_model", "invalid_provider_response",
     "storage_unavailable", "generation_in_progress", "generation_lease_lost", "provider_rate_limited",
     "daily_budget_exhausted", "context_unavailable", "context_invalid", "invalid_model_output",
 ]
@@ -174,7 +175,8 @@ class TripExplanationResponse(BaseModel):
 
         allowed = {
             "unavailable": {"disabled", "provider_not_configured", "provider_timeout",
-                            "provider_error", "storage_unavailable", "generation_in_progress",
+                            "provider_error", "provider_authentication", "invalid_model", "invalid_provider_response",
+                            "storage_unavailable", "generation_in_progress",
                             "generation_lease_lost", "invalid_model_output"},
             "rate_limited": {"provider_rate_limited", "daily_budget_exhausted"},
             "invalid": {"context_unavailable", "context_invalid", "invalid_model_output"},
@@ -188,7 +190,20 @@ class TripExplanationResponse(BaseModel):
         return self
 
 
-class TripPlanResponse(BaseModel):
+ItineraryStatus = Literal["selected", "no_candidates", "no_eligible_stops", "unavailable"]
+PlanValidationStatus = Literal["valid", "repaired", "invalid"]
+
+
+class PlanningOutcomes(BaseModel):
+    # Conservative defaults for legacy contexts without outcome evidence.
+    places_discovery_status: PlacesDiscoveryStatus = "unavailable"
+    fuel_plan_status: Literal["not_required", "complete", "partial", "unavailable", "unsupported"] = "unavailable"
+    itinerary_status: ItineraryStatus = "unavailable"
+    validation_status: PlanValidationStatus = "invalid"
+    combined_route_status: Literal["not_assessed", "verified", "incomplete"] = "not_assessed"
+
+
+class TripPlanResponse(PlanningOutcomes):
     route: RouteResult
     fuel_analysis: FuelAnalysis
     places_discovery_status: PlacesDiscoveryStatus

@@ -164,7 +164,7 @@ def test_place_rejects_boolean_non_numeric_and_non_finite_coordinates(field, val
 
 @pytest.mark.parametrize(
     "field",
-    ["route_progress_km", "detour_duration_seconds", "fuel_on_arrival_l"],
+    ["route_progress_km", "fuel_on_arrival_l"],
 )
 @pytest.mark.parametrize("value", [True, float("nan"), float("inf"), -1])
 def test_fuel_stop_rejects_invalid_non_negative_numeric_fields(field, value):
@@ -172,6 +172,12 @@ def test_fuel_stop_rejects_invalid_non_negative_numeric_fields(field, value):
     data[field] = value
     with pytest.raises(ValidationError):
         FuelStopResult.model_validate(data)
+
+
+@pytest.mark.parametrize("value", [True, float("nan"), float("inf"), "-2"])
+def test_signed_duration_rejects_invalid_values(value):
+    with pytest.raises(ValidationError):
+        FuelStopResult.model_validate({**valid_fuel_stop(), "detour_duration_seconds": value})
 
 
 @pytest.mark.parametrize("value", [True, float("nan"), float("inf"), "-2"])
@@ -298,3 +304,15 @@ def test_failed_explanation_response(status, reason, retry):
 def test_inconsistent_explanation_response_rejected(data):
     with pytest.raises(ValidationError):
         TripExplanationResponse.model_validate(data)
+
+
+@pytest.mark.parametrize("field", [
+    "mileage_kmpl", "tank_capacity_l", "current_fuel_l", "reserve_fraction", "max_detour_minutes",
+])
+@pytest.mark.parametrize("value", [True, "0.5", float("inf"), float("nan")])
+def test_request_must_use_real_finite_numbers(field, value):
+    vehicle = dict(mileage_kmpl=10, tank_capacity_l=40, current_fuel_l=0)
+    preferences = {}
+    (vehicle if field in vehicle else preferences)[field] = value
+    with pytest.raises(ValidationError):
+        TripPlanRequest(origin="Mumbai", destination="Panaji", vehicle=vehicle, preferences=preferences)

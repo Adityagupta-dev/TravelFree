@@ -714,3 +714,18 @@ def test_planner_rejects_invalid_maximum_optional_detour(max_detour):
             destination_route_distance_km=100,
             max_optional_detour_km=max_detour,
         )
+
+
+@pytest.mark.parametrize("fuel,route,remaining,expected", [
+    ("petrol", 30, 10, "not_required"),
+    ("diesel", 500, 200, "complete"),
+    ("petrol", 500, 500, "partial"),
+    ("cng", 500, 200, "unsupported"),
+])
+def test_completion_status(fuel, route, remaining, expected):
+    candidate = make_candidate("node/1", progress=20, origin_distance=20,
+                               destination_distance=remaining)
+    plan = plan_fuel_stops(current_fuel_l=10, tank_capacity_l=40, mileage_kmpl=10,
+                           reserve_fraction=0.15, destination_route_distance_km=route,
+                           station_candidates=[candidate], fuel_type=fuel)
+    assert plan.status == expected
