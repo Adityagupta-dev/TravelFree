@@ -1,5 +1,7 @@
 # TravelFree — Project Context
 
+> Historical project notes. See [README](README.md) for current setup and API behaviour. Planning now validates recommendations before publication. Explanations require a separate request and new generation requires a positive UTC daily budget.
+
 **Last updated:** 26 December 2026
 **Repository:** https://github.com/Adityagupta-dev/TravelFree
 **Branch:** `main`
@@ -35,7 +37,7 @@ The product must remain useful when enrichment data is sparse or external servic
 ### Deterministic calculations; LLM explanations
 
 - Python owns fuel calculations, route distances, detour calculations, candidate filtering and stop selection.
-- Gemini explains the already-computed plan. It must not calculate fuel, invent places, select arbitrary coordinates or overwrite measured values.
+- OpenRouter explains the already-computed plan. It must not calculate fuel, invent places, select arbitrary coordinates or overwrite measured values.
 - The LLM receives bounded context containing validated request details and selected deterministic results.
 - AI failure or invalid AI output must not make an otherwise successful deterministic trip-planning request fail.
 
@@ -71,7 +73,7 @@ Do not introduce extra agents, databases, providers or infrastructure without a 
 - OpenStreetMap data, including local SQLite-backed place discovery and optional Overpass discovery.
 - Shapely and PyProj for geospatial filtering and metric calculations.
 - LangGraph for the itinerary-explanation workflow.
-- `langchain-google-genai` for Google Gemini.
+- HTTPX for OpenRouter chat completions.
 - `python-dotenv` for loading the repository-root `.env`.
 
 ### Frontend
@@ -82,11 +84,11 @@ Do not introduce extra agents, databases, providers or infrastructure without a 
 
 ### AI provider
 
-The selected initial provider is **Google Gemini**, not OpenAI.
+The on-demand provider uses OpenRouter JSON mode and validates the returned draft with Pydantic.
 
-- Model configured in the current provider implementation: `gemini-3.8-flash`.
-- Python package: `langchain-google-genai==4.6.1`.
-- API key variable: `GEMINI_API_KEY`.
+- Default `OPENROUTER_MODEL`: `nvidia/nemotron-3.5-super-vl:free`.
+- Base URL: `OPENROUTER_BASE_URL=https://openrouter.ai/api/v1`. Use explicit free NVIDIA models only.
+- API key variable: `OPENROUTER_API_KEY`.
 - Feature flag: `TRAVELFREE_LLM_ENABLED`.
 - Model availability, quotas and free-tier terms can change. Verify current provider documentation before relying on them.
 
@@ -186,7 +188,7 @@ Check `trip_planning.py`, `itinerary.py`, `fuel.py` and `main.py` before changin
 - `fuel.py`: deterministic fuel calculations and fuel-stop planning.
 - `trip_planning.py`: orchestration of deterministic route, place, itinerary and fuel planning.
 - `schemas.py`: Pydantic request and response contracts.
-- `llm_provider.py`: optional Gemini model construction and configuration.
+- `llm_provider.py`: optional OpenRouter model construction and configuration.
 - `itinerary_graph.py`: LangGraph explanation workflow and explanation validation.
 - `config.py`: repository-root `.env` loading.
 - `main.py`: FastAPI routes, response assembly and optional AI explanation integration.
@@ -255,7 +257,7 @@ Fuel recommendations are separate and currently use `PlaceResult`; they do not r
 
 ---
 
-## 8. LangGraph and Gemini integration
+## 8. LangGraph and OpenRouter integration
 
 The AI workflow is deliberately small. LangGraph provides explicit orchestration; it is not evidence that the application contains autonomous agents.
 
@@ -289,7 +291,7 @@ Validation checks structured shape, stop references and other configured restric
 ### Provider configuration and fallback
 
 - AI is optional.
-- `TRAVELFREE_LLM_ENABLED` must be truthy and `GEMINI_API_KEY` must be present for the provider to be created.
+- `TRAVELFREE_LLM_ENABLED` must be truthy and `OPENROUTER_API_KEY` must be present for the provider to be created.
 - Missing key or disabled flag means deterministic response only.
 - Expected provider or explanation-validation failures fall back to the deterministic response.
 - Unexpected programming errors should not be hidden by a broad `except Exception`.
@@ -309,7 +311,7 @@ Examples:
 - Access, convenience, popularity, opening hours and facilities must not be asserted without supporting data.
 - Detour claims must be supported by measured detour fields.
 
-**These are prompt instructions, not deterministic semantic guarantees.** Tests verify prompt content and structured validation, not that Gemini always obeys every factual constraint. Do not describe this as complete hallucination prevention.
+**These are prompt instructions, not deterministic semantic guarantees.** Tests verify prompt content and structured validation, not that OpenRouter always obeys every factual constraint. Do not describe this as complete hallucination prevention.
 
 ---
 
@@ -325,7 +327,7 @@ Examples:
 - Bounded, measured non-fuel itinerary.
 - React/Vite/TypeScript frontend with Leaflet-based map and itinerary/place UI.
 - LangGraph explanation workflow.
-- Optional Gemini structured-output integration.
+- Optional OpenRouter structured-output integration.
 - `.env` loading from repository root with environment-variable precedence.
 - Deterministic fallback when AI is disabled, unavailable or returns expected provider/validation errors.
 - Selected OSM metadata preservation for itinerary stops.
@@ -378,7 +380,8 @@ The repository-root `.env` is local-only and ignored by Git.
 Relevant AI settings:
 
 ```dotenv
-GEMINI_API_KEY=your_actual_key
+OPENROUTER_API_KEY=
+TRAVELFREE_AI_DAILY_BUDGET=0
 TRAVELFREE_LLM_ENABLED=true
 ```
 
@@ -443,7 +446,7 @@ Normalized PlaceEnrichment
 Bounded TripExplanationContext
         |
         v
-Existing LangGraph + Gemini
+Existing LangGraph + OpenRouter
 ```
 
 Enrichment is optional and separate from deterministic route/fuel planning.
@@ -460,7 +463,7 @@ Do not match places by name alone. Use a combination of:
 
 Use conservative acceptance thresholds. If identity is ambiguous, do not attach external information.
 
-Gemini must not decide whether two provider records refer to the same physical place.
+OpenRouter must not decide whether two provider records refer to the same physical place.
 
 ### Normalized data model
 
@@ -615,7 +618,7 @@ The strongest technical story:
 - Deterministic route, fuel and detour calculations.
 - Geospatial place discovery and filtering.
 - Explicit LangGraph orchestration.
-- Gemini structured output with bounded context.
+- OpenRouter structured output with bounded context.
 - Graceful fallback to deterministic results.
 - Data provenance and conservative place matching.
 - Tests for calculations, validation and failure behaviour.
@@ -631,7 +634,7 @@ Avoid claiming:
 
 A defensible interview explanation:
 
-> TravelFree separates deterministic trip planning from AI-generated explanations. Python owns route-related calculations, fuel feasibility, candidate selection and measured detours. LangGraph orchestrates a bounded Gemini explanation workflow, and expected AI failures fall back to the deterministic plan. The next step is adding source-attributed place enrichment without making external knowledge services a dependency of core trip planning.
+> TravelFree separates deterministic trip planning from AI-generated explanations. Python owns route-related calculations, fuel feasibility, candidate selection and measured detours. LangGraph orchestrates a bounded OpenRouter explanation workflow, and expected AI failures fall back to the deterministic plan. The next step is adding source-attributed place enrichment without making external knowledge services a dependency of core trip planning.
 
 ---
 

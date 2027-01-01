@@ -10,7 +10,7 @@ little fuel to reach the next one. TravelFree uses route measurements and a fuel
 evaluate those trade-offs before setting out.
 
 **AI explanations are optional and off by default.** The planner selects stops and calculates fuel
-requirements without Gemini. After the plan appears, you can request a summary and explanations for individual
+requirements without OpenRouter. After the plan appears, you can request a summary and explanations for individual
 stops.
 
 ## Screenshots
@@ -62,7 +62,7 @@ automatically. Editing the inputs or replanning clears the previous explanation.
 
 ## How it works
 
-TravelFree uses two separate API requests. Only the second can invoke Gemini.
+TravelFree uses two separate API requests. Only the second can invoke OpenRouter.
 
 ```mermaid
 flowchart TD
@@ -78,8 +78,9 @@ flowchart TD
         Discovery --> Measure["Candidate detours via OSRM Table"]
         Measure --> Fuel["Fuel and reserve checks"]
         Measure --> Stops["Itinerary selection"]
-        Fuel --> Result["Validated trip plan"]
-        Stops --> Result
+        Fuel --> Check["Replay fuel legs and check itinerary"]
+        Stops --> Check
+        Check --> Result["At most one repair and recheck, retain verified results"]
     end
 
     Result --> Save["Attempt to save trusted snapshot"]
@@ -94,7 +95,7 @@ flowchart TD
         Prepare -. eligible cache misses .-> Wikidata["Wikidata"]
         Prepare --> Lookup["Check explanation cache"]
         Lookup -->|Miss| Reserve["Recheck cache and reserve budget and lease"]
-        Reserve -->|Reserved| Graph["LangGraph and Gemini"]
+        Reserve -->|Reserved| Graph["LangGraph and OpenRouter"]
         Graph --> Validate["Validate output and check lease ownership"]
     end
 
@@ -148,7 +149,7 @@ checks for digits in prose outside recognized stop IDs. These checks cannot guar
 | API | Python, FastAPI, Pydantic v2, Uvicorn, HTTPX |
 | Routing and geometry | OSRM Route and Table APIs, Shapely, PyProj |
 | Place data | OpenStreetMap, Python osmium bindings, SQLite RTree, optional Overpass |
-| Explanations | Wikidata, LangGraph, LangChain Google GenAI integration, Gemini |
+| Explanations | Wikidata, LangGraph, OpenRouter (free NVIDIA model via HTTPX) |
 | Verification | pytest, pytest-asyncio, TypeScript, ESLint |
 
 ```text
@@ -224,7 +225,9 @@ override values you might later add to `.env`.
 | `TRAVELFREE_EXPLANATION_CACHE` | `backend/.cache/trip_explanations.sqlite3`. Writable snapshots, explanations, daily counters and leases. |
 | `TRAVELFREE_LLM_ENABLED` | `false`. Enable the on-demand explanation workflow. |
 | `TRAVELFREE_AI_DAILY_BUDGET` | `0`. Maximum new generation reservations per UTC day. |
-| `GEMINI_API_KEY` | Unset. Backend credential for Gemini generation. |
+| `OPENROUTER_API_KEY` | Unset. Backend-only OpenRouter bearer credential. |
+| `OPENROUTER_MODEL` | `nvidia/nemotron-3.5-super-vl:free`. Only explicit NVIDIA model IDs ending in `:free` are accepted. |
+| `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1`. Only the official base URL is accepted. |
 | `TRAVELFREE_WIKIDATA_USER_AGENT` | Unset. Descriptive application identifier and genuine contact URL or email for live Wikidata retrieval. |
 
 Use three distinct database files. Relative cache paths resolve from the repository root. Keep local
@@ -236,12 +239,13 @@ See [frontend settings](frontend/.env.example). Never put secrets in browser-vis
 ### Enabling optional explanations
 
 To allow new generation, set `TRAVELFREE_LLM_ENABLED=true`, configure a positive daily budget and supply your
-own Gemini key privately. Configure a real, maintained Wikidata contact before enabling live enrichment.
+own OpenRouter key privately. Configure a real, maintained Wikidata contact before enabling live enrichment.
 
-The configured model identifier is `gemini-3.8-flash`. Access and availability depend on the provider and
-account. The local budget does not guarantee free usage or enforce a provider billing limit.
+Remove any old `OPENROUTER_MODEL=openrouter/free` setting to use the default [NVIDIA model](https://openrouter.ai/nvidia/nemotron-3.5-super-vl:free).
+The adapter makes one chat completions request in JSON mode with zero prompt and completion price ceilings.
+Model availability, supported parameters and provider limits can change. There is no paid fallback.
 
-An enabled explanation request can send selected entity IDs to Wikidata and trip context to Gemini.
+An enabled explanation request can send selected entity IDs to Wikidata and trip context to OpenRouter.
 AI-disabled planning requires neither service.
 
 ## API overview
@@ -293,6 +297,16 @@ A successful response contains `route`, `places`, `places_discovery_status`, `fu
 
 Invalid input or an unsupported location can return HTTP 422. Upstream response and availability errors can
 return HTTP 502 or 503. Check warnings even on HTTP 200.
+
+Send finite JSON numbers for fuel, mileage, reserve and detour inputs. Fuel calculations that overflow return HTTP 422. Signed detours are differences
+from the base route, so an OSRM comparison can return a negative duration or distance.
+
+| Planning field | Interpretation |
+| --- | --- |
+| `fuel_plan_status` | `not_required` permits an optional refill. `complete` verifies the measured fuel legs. `partial` verifies a prefix only. `unavailable` establishes no required sequence. `unsupported` disables recommendations. |
+| `itinerary_status` | `selected`, `no_candidates`, `no_eligible_stops` or `unavailable`. |
+| `validation_status` | `valid` means the returned recommendations passed their checks, even for a partial plan. `repaired` indicates a successful correction. `invalid` signals incomplete recovery. |
+| `combined_route_status` | Currently always `not_assessed`. Fuel feasibility with all sightseeing detours is unknown. |
 
 ### Request an explanation
 
@@ -350,16 +364,34 @@ Tests cover fuel feasibility, place discovery, itinerary selection, identity val
 concurrent reservations, cancellation and API contracts. Provider tests use mocks and injected models. Some
 checks require local datasets or filesystem capabilities. Review the reported skips.
 
+**Opt-in live explanation check** (from the repository root)
+
+This sends one synthetic snapshot through the in-process explanation endpoint to OpenRouter.
+It uses the backend key, a temporary SQLite store and an isolated one-attempt budget. It explicitly enables
+generation for this test only. The default NVIDIA model can be changed with `TRAVELFREE_SMOKE_MODEL`.
+
+```powershell
+Set-Location backend
+$env:TRAVELFREE_OPENROUTER_SMOKE = '1'
+try {
+    ..\.venv\Scripts\python.exe -B -m pytest -p no:cacheprovider -q -s tests/test_openrouter_live.py
+} finally {
+    Remove-Item Env:TRAVELFREE_OPENROUTER_SMOKE
+}
+```
+
 **Frontend**
 
 ```powershell
 Set-Location frontend
+node --test tests/planning-outcomes.test.mjs
 npm.cmd run lint
 npm.cmd run build
 ```
 
-The build runs TypeScript compilation before Vite bundling. The frontend has no dedicated automated test
-runner. For a browser smoke test, select a stop, check its popup, switch tabs and request an explanation with
+The Node tests render the results and fuel panels without Leaflet and check the planning status messages.
+The build runs TypeScript compilation before Vite bundling.
+For a browser smoke test, select a stop, check its popup, switch tabs and request an explanation with
 AI disabled. Verify that the trip remains usable and that replanning clears the message.
 
 ## Reliability and limitations
@@ -370,12 +402,16 @@ AI disabled. Verify that the trip remains usable and that replanning clears the 
   mapped place may be closed or inaccessible. Verify road conditions, access and fuel availability before
   travelling.
 - **Fuel.** Actual mileage varies. Station prices and live stock are unavailable. The planner uses a bounded
-  greedy search and cannot guarantee a globally optimal sequence. **CNG and other unsupported fuel types
+  greedy search and cannot guarantee a globally optimal sequence. Recovery keeps an already verified complete
+  sequence. A partial replacement must extend the original verified prefix or establish a complete sequence. **CNG and other unsupported fuel types
   receive no fuel recommendations. Do not rely on their litre-based analysis fields.**
 - **Enrichment.** Missing references, unsupported classes or discrepancies between feature centres can leave
   valid places without facts. Wikidata's 12-second per-entity network budget includes attempts and retry
   waits, excluding synchronous decoding and parsing.
-- **Generation.** The model invocation has a 15-second provider timeout and a 20-second application deadline.
+- **Generation.** The default NVIDIA model receives `reasoning.effort=none` and a short prose request.
+  HTTPX allows 5 seconds each for connecting, writing and pool waits, and 35 seconds of read inactivity.
+  A 40-second deadline bounds the entire model invocation within the 60-second generation lease.
+  The model timing includes HTTP and JSON decoding. The decode event includes numeric token counts when supplied.
   Storage and enrichment add time outside that deadline. Provider availability and successful generation are
   not guaranteed.
 - **Storage.** SQLite coordinates local generation reservations and leases. Explanation cache hits consume no
@@ -407,7 +443,7 @@ Review [Wikidata licensing](https://www.wikidata.org/wiki/Wikidata:Licensing)
 and the [Wikimedia User-Agent policy](https://foundation.wikimedia.org/wiki/Policy:Wikimedia_Foundation_User-Agent_Policy)
 before using live enrichment. Check the applicable terms and usage limits for
 [OSRM](https://project-osrm.org/), [Overpass](https://wiki.openstreetmap.org/wiki/Overpass_API)
-and the [Gemini API](https://ai.google.dev/gemini-api/terms).
+and [OpenRouter](https://openrouter.ai/terms).
 
 The repository does not currently include a software `LICENSE` file. Third-party data and dependency licenses
 are separate from licensing the application source code. Maintainers should choose and add a software license
