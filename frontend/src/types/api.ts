@@ -128,6 +128,7 @@ export type TripExplanationResponse =
   | {
       status: 'unavailable'
       reason: 'disabled' | 'provider_not_configured' | 'provider_timeout' | 'provider_error'
+        | 'provider_authentication' | 'invalid_model' | 'invalid_provider_response'
         | 'storage_unavailable' | 'generation_lease_lost' | 'invalid_model_output'
       ai_explanation: null
       retry_after_seconds: null
@@ -140,6 +141,10 @@ export type TripExplanationResponse =
     }
 
 export interface TripPlanResponse {
+  fuel_plan_status: 'not_required' | 'complete' | 'partial' | 'unavailable' | 'unsupported'
+  itinerary_status: 'selected' | 'no_candidates' | 'no_eligible_stops' | 'unavailable'
+  validation_status: 'valid' | 'repaired' | 'invalid'
+  combined_route_status: 'not_assessed' | 'verified' | 'incomplete'
   places_discovery_status: PlacesDiscoveryStatus
   route: RouteResult
   fuel_analysis: FuelAnalysis

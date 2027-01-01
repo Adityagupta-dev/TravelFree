@@ -22,6 +22,9 @@ function explanationMessage(state: ExplanationState) {
       : 'The AI provider is limiting requests. Please try again later.'
   }
   if (state.status === 'unavailable') {
+    if (state.reason === 'invalid_model' || state.reason === 'provider_authentication') {
+      return 'The AI provider configuration needs attention. Your trip plan is still available.'
+    }
     if (state.reason === 'disabled') return 'AI explanations are disabled for this installation. Your trip plan is still available.'
     if (state.reason === 'provider_not_configured') return 'The AI provider has not been configured. Your trip plan is still available.'
     if (state.reason === 'generation_in_progress') return 'An explanation is already in progress. Try again shortly.'

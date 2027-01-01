@@ -1,22 +1,30 @@
-import type { FuelAnalysis } from '../types/api'
+import type { FuelAnalysis, TripPlanResponse } from '../types/api'
 
 interface FuelPanelProps {
+  status: TripPlanResponse['fuel_plan_status']
   analysis: FuelAnalysis
   selectedPlaceId: string | null
   onSelect: (stopId: string) => void
 }
 
-export default function FuelPanel({ analysis, selectedPlaceId, onSelect }: FuelPanelProps) {
+export default function FuelPanel({ status, analysis, selectedPlaceId, onSelect }: FuelPanelProps) {
   return (
     <section aria-labelledby="fuel-heading">
       <h2 id="fuel-heading" className="text-base font-bold text-[#193b36]">Fuel stops</h2>
-      <p className="mt-1">
+      <p className="mt-1 font-medium">{{
+        complete: 'The measured fuel legs reach the destination assuming full refills.',
+        not_required: 'The direct route needs no refill.',
+        partial: 'Only the listed legs were verified. Further refuelling may be necessary.',
+        unavailable: 'No complete fuel plan could be established.',
+        unsupported: 'Litre-based estimates are unavailable for this fuel type.',
+      }[status]}</p>
+      {status !== 'unsupported' && <p className="mt-1">
         You need{' '}
         <strong className="font-semibold text-[#193b36] tabular-nums">
           {analysis.additional_fuel_required_l.toLocaleString(undefined, { maximumFractionDigits: 2 })} L
         </strong>{' '}
         of additional fuel to finish with the required reserve.
-      </p>
+      </p>}
       {analysis.recommended_stops.length === 0 ? (
         <p className="mt-3">No fuel stop recommendations are available for this trip.</p>
       ) : (

@@ -139,6 +139,7 @@ export default function TripResultsPanel({
               )}
               {activeView === 'Fuel' && (
                 <FuelPanel
+                  status={trip.fuel_plan_status}
                   analysis={trip.fuel_analysis}
                   selectedPlaceId={selectedPlaceId}
                   onSelect={(stopId) => {
@@ -199,23 +200,25 @@ function ResultTabs({ activeView, onChange }: { activeView: View; onChange: (vie
 }
 
 function RouteOverview({ trip }: { trip: TripPlanResponse }) {
-  // The API also includes a general fuel-estimate disclaimer in top-level warnings.
-  const fuelWarnings = [...new Set([
-    ...trip.fuel_analysis.warnings,
-    ...trip.warnings.filter((warning) =>
-      warning !== 'Fuel figures are estimates; actual mileage varies with conditions.' &&
-      !(trip.places_discovery_status === 'unavailable' &&
-        warning === 'Place discovery is unavailable. Fuel-stop recommendations cannot be established from mapped stations. Verify fuel availability before travelling.'),
-    ),
-  ])]
+  const fuelWarnings = [...new Set([...trip.fuel_analysis.warnings, ...trip.warnings])]
+  const fuel = {
+    complete: 'Fuel legs verified', not_required: 'No refill needed', partial: 'Partial fuel plan',
+    unavailable: 'Fuel plan unavailable', unsupported: 'Unsupported fuel type',
+  }[trip.fuel_plan_status]
+  const visits = {
+    selected: 'Stops selected', no_candidates: 'No candidates', no_eligible_stops: 'No eligible stops',
+    unavailable: 'Itinerary unavailable',
+  }[trip.itinerary_status]
 
   return (
     <>
-      <h2 className="text-base font-bold text-[#193b36]">
-        {trip.places_discovery_status === 'unavailable'
-          ? 'Route ready'
-          : fuelWarnings.length > 0 ? 'Trip plan has limitations' : 'Trip plan ready'}
-      </h2>
+      <h2 className="text-base font-bold text-[#193b36]">{fuel} &middot; {visits}</h2>
+      <p className="text-sm">
+        {trip.validation_status === 'repaired' && 'Recommendations corrected. '}
+        {trip.validation_status === 'invalid' && 'Plan verification incomplete. '}
+        {trip.combined_route_status === 'not_assessed' && 'Fuel range with sightseeing detours has not been assessed.'}
+        {trip.combined_route_status === 'incomplete' && 'Combined route incomplete.'}
+      </p>
       <p className="mt-1 tabular-nums">
         {trip.route.distance_km.toFixed(1)} km · {Math.round(trip.route.duration_minutes)} min
         {trip.places_discovery_status === 'available' && (
@@ -227,12 +230,6 @@ function RouteOverview({ trip }: { trip: TripPlanResponse }) {
         && trip.itinerary.stops.length === 0 && (
         <p className="mt-2 text-sm text-[#50655e]">
           Place discovery completed, but no mapped places were found for this route.
-        </p>
-      )}
-      {trip.places_discovery_status === 'unavailable' && (
-        <p role="alert" className="mt-2 rounded-md border-l-4 border-amber-500 bg-amber-50 px-3 py-2 text-[13px] leading-5 text-amber-950">
-          Place discovery is unavailable. Fuel-stop recommendations cannot be established from mapped stations.
-          Verify fuel availability before travelling.
         </p>
       )}
       {fuelWarnings.length > 0 && (
