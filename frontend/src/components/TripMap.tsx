@@ -199,7 +199,8 @@ export default function TripMap({
                   Detour: {Number.isFinite(stop.detour_distance_km)
                     ? `${stop.detour_distance_km.toFixed(1)} km` : 'Unavailable'}
                   {Number.isFinite(stop.fuel_on_arrival_l)
-                    && <><br />Fuel on arrival: {stop.fuel_on_arrival_l.toFixed(1)} L</>}
+                    && <><br />Estimated arrival fuel: {stop.fuel_on_arrival_l.toFixed(1)} L
+                      <br />Excludes sightseeing detours.</>}
                   {stop.refill_assumption && <><br />Refill: {stop.refill_assumption}</>}
                   {stop.reason && <><br />{stop.reason}</>}
                 </Popup>

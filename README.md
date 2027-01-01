@@ -83,7 +83,9 @@ flowchart TD
         Check --> Result["At most one repair and recheck, retain verified results"]
     end
 
-    Result --> Save["Attempt to save trusted snapshot"]
+    Result --> Combined["Check fuel across ordered stops via OSRM Route when eligible"]
+    Combined --> Recovery["On reserve breach, remeasure up to two reduced selections"]
+    Recovery --> Save["Attempt to save trusted snapshot"]
     Save --> Store[("Explanation SQLite")]
     Save -->|Plan and nullable reference| UI
 
@@ -117,8 +119,27 @@ flowchart TD
   prefers confirmed matches. It can recommend a station with unknown availability and flags the uncertainty.
 - **Optional refills.** The station must be reachable within the reserve policy. A simulated refill must
   preserve reserve through arrival and improve the remaining margin at the destination.
-- **Detours.** The itinerary evaluates stops individually where route measurements are available. Adding all
-  suggested stops can change the journey in ways their individual detours do not capture.
+- **Detours.** Each stop shows its individual detour relative to the base route. The displayed route,
+  fuel estimates and station arrival figures do not include all sightseeing detours.
+- **Road access.** Before selecting visits, the planner checks the OSRM Table endpoints and both
+  road positions for each candidate using the same distance checks as the ordered route below.
+  The incoming and outgoing positions must agree. If a visit fails, the planner can select another
+  candidate from the existing shortlist without another Table request. Skipped places remain
+  eligible for Places Explorer within the usual response limit.
+- **Combined fuel check.** After validation, eligible plans with sightseeing stops make one additional
+  OSRM Route request, bounded to ten seconds. It visits those stops and required fuel stations in route
+  order. Optional refills are excluded. Fuel is checked before each full refill and at the destination.
+  Consumption is evaluated cumulatively since departure or the last required refill. At numerical
+  boundaries the planner compares the decimal inputs exactly, without relaxing the reserve.
+  Each ordered waypoint must be within 150 m of its requested position. Its reported snap distance
+  must agree with the WGS84 distance within 2 m or 1%, whichever is greater. This conservative
+  rule also applies to large features whose mapped centres may be far from a road. An untrusted
+  initial measurement leaves the stops intact and the combined route unassessed. Snapped road
+  positions cannot establish site access or fuel availability.
+  On a reserve violation, the planner can try two shorter itineraries within ten additional seconds.
+  Each trial drops one visit from the failing fuel segment, prioritising the largest individual detour.
+  Required refills stay fixed. Only a fresh, fully replayed route with at least one visit can replace
+  the original selection. Otherwise the original stops and reserve warning remain visible.
 
 ### What an explanation can use
 
@@ -306,7 +327,13 @@ from the base route, so an OSRM comparison can return a negative duration or dis
 | `fuel_plan_status` | `not_required` permits an optional refill. `complete` verifies the measured fuel legs. `partial` verifies a prefix only. `unavailable` establishes no required sequence. `unsupported` disables recommendations. |
 | `itinerary_status` | `selected`, `no_candidates`, `no_eligible_stops` or `unavailable`. |
 | `validation_status` | `valid` means the returned recommendations passed their checks, even for a partial plan. `repaired` indicates a successful correction. `invalid` signals incomplete recovery. |
-| `combined_route_status` | Currently always `not_assessed`. Fuel feasibility with all sightseeing detours is unknown. |
+| `combined_route_status` | `verified` means measured legs preserve reserve under the stated assumptions. `incomplete` means a measured leg violates reserve. `not_assessed` means the check was skipped or measurements were unavailable. |
+| `combined_route` | Null when unassessed. Otherwise includes fuel assumptions, the number of recovery measurements attempted and the IDs and names of visits actually removed. Only a verified route has a non-null `verified_distance_km`. |
+
+Expand the fuel check in the results panel to see starting fuel, tank capacity, mileage, reserve
+and refill assumptions. The combined distance sums the final ordered driving legs. The map,
+`route.distance_km` and duration still describe the base route. Station arrival estimates exclude
+sightseeing detours.
 
 ### Request an explanation
 

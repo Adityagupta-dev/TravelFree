@@ -140,11 +140,27 @@ export type TripExplanationResponse =
       retry_after_seconds: null
     }
 
+export interface CombinedRouteDetails {
+  verified_distance_km: number | null
+  recovery_attempts: number
+  removed_stops: { stop_id: string; name: string | null }[]
+  fuel_assumptions: {
+    mileage_kmpl: number
+    tank_capacity_l: number
+    initial_fuel_l: number
+    reserve_fraction: number
+    reserve_l: number
+    refill_policy: 'full_at_required_stops'
+    optional_refills_included: boolean
+  }
+}
+
 export interface TripPlanResponse {
   fuel_plan_status: 'not_required' | 'complete' | 'partial' | 'unavailable' | 'unsupported'
   itinerary_status: 'selected' | 'no_candidates' | 'no_eligible_stops' | 'unavailable'
   validation_status: 'valid' | 'repaired' | 'invalid'
   combined_route_status: 'not_assessed' | 'verified' | 'incomplete'
+  combined_route: CombinedRouteDetails | null
   places_discovery_status: PlacesDiscoveryStatus
   route: RouteResult
   fuel_analysis: FuelAnalysis

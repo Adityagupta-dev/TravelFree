@@ -199,10 +199,49 @@ function ResultTabs({ activeView, onChange }: { activeView: View; onChange: (vie
   )
 }
 
+function CombinedRoute({ trip }: { trip: TripPlanResponse }) {
+  const details = trip.combined_route
+  if (!details || trip.combined_route_status === 'not_assessed') return null
+  const { fuel_assumptions: fuel, recovery_attempts: attempts, removed_stops: removed } = details
+  const verified = trip.combined_route_status === 'verified' && details.verified_distance_km != null
+  const reserve = fuel.reserve_fraction.toLocaleString(undefined, { style: 'percent', maximumFractionDigits: 2 })
+
+  return (
+    <details className="mt-2 rounded-lg bg-[#edf3ed] px-3 py-2 text-sm text-[#193b36]">
+      <summary className="cursor-pointer font-semibold focus-visible:outline-2">
+        {verified
+          ? `With stops · ${details.verified_distance_km?.toFixed(1)} km · Reserve verified`
+          : 'With stops · Below fuel reserve'}
+        <span className="ml-2 text-xs font-medium underline">Fuel assumptions{attempts > 0 && ' and changes'}</span>
+      </summary>
+      {attempts > 0 && (
+        <p className="mt-2">
+          {attempts} route adjustment{attempts === 1 ? '' : 's'} tried.{' '}
+          {verified && removed.length > 0
+            ? <>Removed {removed.map(stop => stop.name?.trim() || 'Unnamed stop').join(', ')}.</>
+            : 'Original stops retained.'}
+        </p>
+      )}
+      <p className="mt-2 tabular-nums">
+        Starting fuel {fuel.initial_fuel_l} L · Tank {fuel.tank_capacity_l} L · {fuel.mileage_kmpl} km/L
+        {' '}· Reserve {reserve} ({fuel.reserve_l.toLocaleString(undefined, { maximumFractionDigits: 3 })} L)
+      </p>
+      <p className="mt-1">
+        Assumes a full refill at each required fuel stop.{' '}
+        {fuel.optional_refills_included ? 'Optional refills included.' : 'Optional refills excluded.'}
+        {' '}Check fuel availability before travelling.
+      </p>
+      <p className="mt-1">The map and driving time show the base route. Fuel tab estimates exclude sightseeing detours.</p>
+    </details>
+  )
+}
+
 function RouteOverview({ trip }: { trip: TripPlanResponse }) {
   const fuelWarnings = [...new Set([...trip.fuel_analysis.warnings, ...trip.warnings])]
   const fuel = {
-    complete: 'Fuel legs verified', not_required: 'No refill needed', partial: 'Partial fuel plan',
+    complete: trip.combined_route_status === 'not_assessed' ? 'Fuel-only route verified' : 'Fuel legs verified',
+    not_required: trip.combined_route_status === 'not_assessed' ? 'Base route needs no refill' : 'No refill needed',
+    partial: 'Partial fuel plan',
     unavailable: 'Fuel plan unavailable', unsupported: 'Unsupported fuel type',
   }[trip.fuel_plan_status]
   const visits = {
@@ -212,19 +251,22 @@ function RouteOverview({ trip }: { trip: TripPlanResponse }) {
 
   return (
     <>
-      <h2 className="text-base font-bold text-[#193b36]">{fuel} &middot; {visits}</h2>
+      <h2 className="text-base font-bold text-[#193b36]">
+        {trip.combined_route_status === 'incomplete' ? 'Review fuel plan' : fuel} &middot; {visits}
+      </h2>
       <p className="text-sm">
-        {trip.validation_status === 'repaired' && 'Recommendations corrected. '}
+        {trip.validation_status === 'repaired' && !trip.combined_route?.removed_stops.length && 'Recommendations corrected. '}
         {trip.validation_status === 'invalid' && 'Plan verification incomplete. '}
         {trip.combined_route_status === 'not_assessed' && 'Fuel range with sightseeing detours has not been assessed.'}
-        {trip.combined_route_status === 'incomplete' && 'Combined route incomplete.'}
+        {trip.combined_route_status === 'incomplete' && !trip.combined_route && 'Combined route incomplete.'}
       </p>
       <p className="mt-1 tabular-nums">
-        {trip.route.distance_km.toFixed(1)} km · {Math.round(trip.route.duration_minutes)} min
+        Base route · {trip.route.distance_km.toFixed(1)} km · {Math.round(trip.route.duration_minutes)} min
         {trip.places_discovery_status === 'available' && (
-          <> · {trip.fuel_analysis.recommended_stops.length} recommended fuel stops</>
+          <> · {trip.fuel_analysis.recommended_stops.length} recommended fuel stop{trip.fuel_analysis.recommended_stops.length !== 1 && 's'}</>
         )}
       </p>
+      <CombinedRoute trip={trip} />
       {trip.places_discovery_status === 'available'
         && trip.places.length === 0
         && trip.itinerary.stops.length === 0 && (

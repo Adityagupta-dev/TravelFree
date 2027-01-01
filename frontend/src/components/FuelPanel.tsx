@@ -19,12 +19,15 @@ export default function FuelPanel({ status, analysis, selectedPlaceId, onSelect 
         unsupported: 'Litre-based estimates are unavailable for this fuel type.',
       }[status]}</p>
       {status !== 'unsupported' && <p className="mt-1">
-        You need{' '}
+        The base route requires{' '}
         <strong className="font-semibold text-[#193b36] tabular-nums">
           {analysis.additional_fuel_required_l.toLocaleString(undefined, { maximumFractionDigits: 2 })} L
         </strong>{' '}
         of additional fuel to finish with the required reserve.
       </p>}
+      {analysis.recommended_stops.length > 0 && (
+        <p className="mt-1 text-sm">Station arrival estimates exclude sightseeing detours.</p>
+      )}
       {analysis.recommended_stops.length === 0 ? (
         <p className="mt-3">No fuel stop recommendations are available for this trip.</p>
       ) : (
@@ -53,7 +56,7 @@ export default function FuelPanel({ status, analysis, selectedPlaceId, onSelect 
                         <span className="block text-sm font-semibold text-[#193b36] tabular-nums">{stop.route_progress_km.toFixed(1)} km</span>
                       </span>
                       <span>
-                        Fuel on arrival
+                        Estimated arrival fuel
                         <span className="block text-sm font-semibold text-[#193b36] tabular-nums">{stop.fuel_on_arrival_l.toFixed(1)} L</span>
                       </span>
                       <span>
