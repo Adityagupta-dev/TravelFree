@@ -1,116 +1,155 @@
+import asyncio
+import json
+
+import httpx
 import pytest
-from langchain_google_genai.chat_models import GoogleGenerativeAIError
+from pydantic import ValidationError
 
-from app import llm_provider
-from app.itinerary_graph import ExplanationDraft, ExplanationProviderError
-
-
-@pytest.mark.parametrize("flag", [None, "false", "0", "no", "off", ""])
-def test_false_or_missing_configuration_returns_none(monkeypatch, flag):
-    if flag is None:
-        monkeypatch.delenv("TRAVELFREE_LLM_ENABLED", raising=False)
-    else:
-        monkeypatch.setenv("TRAVELFREE_LLM_ENABLED", flag)
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    monkeypatch.setattr(
-        llm_provider,
-        "ChatGoogleGenerativeAI",
-        lambda **_: pytest.fail("Gemini should not be constructed when disabled"),
-    )
-
-    assert llm_provider.get_explanation_model() is None
+from app import llm_provider as provider
+from app.itinerary_graph import ExplanationDraft, ExplanationProviderError, ProviderAPIError
 
 
-def test_missing_api_key_returns_none(monkeypatch):
+@pytest.fixture(autouse=True)
+def config(monkeypatch):
     monkeypatch.setenv("TRAVELFREE_LLM_ENABLED", "true")
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    monkeypatch.setattr(
-        llm_provider,
-        "ChatGoogleGenerativeAI",
-        lambda **_: pytest.fail("Gemini should not be constructed without a key"),
-    )
-
-    assert llm_provider.get_explanation_model() is None
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fake-key")
+    monkeypatch.delenv("OPENROUTER_MODEL", raising=False)
+    monkeypatch.delenv("OPENROUTER_BASE_URL", raising=False)
 
 
-@pytest.mark.parametrize("flag", ["true", "1", "yes", "on"])
-def test_successful_model_construction_returns_structured_model(monkeypatch, flag):
-    monkeypatch.setenv("TRAVELFREE_LLM_ENABLED", flag)
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    structured_model = object()
-
-    class FakeChatModel:
-        def with_structured_output(self, schema):
-            assert schema is ExplanationDraft
-            return structured_model
-
-    monkeypatch.setattr(
-        llm_provider,
-        "ChatGoogleGenerativeAI",
-        lambda **_: FakeChatModel(),
-    )
-
-    assert llm_provider.get_explanation_model() is structured_model
+@pytest.mark.parametrize("key,value", [
+    ("TRAVELFREE_LLM_ENABLED", "false"), ("OPENROUTER_API_KEY", " "),
+])
+def test_disabled_or_missing_key(monkeypatch, key, value):
+    monkeypatch.setenv(key, value)
+    assert provider.get_explanation_model() is None
 
 
-def test_api_key_is_passed_explicitly(monkeypatch):
-    monkeypatch.setenv("TRAVELFREE_LLM_ENABLED", "on")
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    captured = {}
-
-    class FakeChatModel:
-        def with_structured_output(self, schema):
-            return schema
-
-    def fake_chat_model(**kwargs):
-        captured.update(kwargs)
-        return FakeChatModel()
-
-    monkeypatch.setattr(llm_provider, "ChatGoogleGenerativeAI", fake_chat_model)
-
-    assert llm_provider.get_explanation_model() is ExplanationDraft
-    assert captured == {
-        "model": llm_provider.GEMINI_MODEL,
-        "google_api_key": "test-key",
-        "timeout": 15.0,
-        "max_retries": 1,
-    }
+@pytest.mark.parametrize("key,value", [
+    ("OPENROUTER_MODEL", "nvidia/paid"),
+    ("OPENROUTER_MODEL", "openrouter/free"),
+    ("OPENROUTER_BASE_URL", "https://other.invalid"),
+    ("OPENROUTER_API_KEY", "bad\nkey"),
+])
+def test_unsafe_configuration(monkeypatch, key, value):
+    monkeypatch.setenv(key, value)
+    with pytest.raises(ExplanationProviderError):
+        provider.get_explanation_model()
 
 
-def test_invalid_feature_flag_raises_configuration_error(monkeypatch):
-    monkeypatch.setenv("TRAVELFREE_LLM_ENABLED", "sometimes")
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-
-    with pytest.raises(ValueError, match="TRAVELFREE_LLM_ENABLED"):
-        llm_provider.get_explanation_model()
+def test_bad_flag(monkeypatch):
+    monkeypatch.setenv("TRAVELFREE_LLM_ENABLED", "maybe")
+    with pytest.raises(ValueError):
+        provider.get_explanation_model()
 
 
-def test_model_construction_failure_is_propagated(monkeypatch):
-    monkeypatch.setenv("TRAVELFREE_LLM_ENABLED", "true")
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-
-    def fail_to_construct(**_kwargs):
-        raise GoogleGenerativeAIError("fake Gemini construction failure")
-
-    monkeypatch.setattr(llm_provider, "ChatGoogleGenerativeAI", fail_to_construct)
-
-    with pytest.raises(ExplanationProviderError, match="Gemini model setup failed"):
-        llm_provider.get_explanation_model()
+def mock_client(monkeypatch, handler):
+    original = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: original(
+        **kwargs, transport=httpx.MockTransport(handler),
+    ))
 
 
-def test_structured_output_wrapping_failure_is_propagated(monkeypatch):
-    monkeypatch.setenv("TRAVELFREE_LLM_ENABLED", "true")
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+@pytest.mark.asyncio
+async def test_structured_request(monkeypatch):
+    assert provider.get_explanation_model().model == "nvidia/nemotron-3.5-super-vl:free"
+    monkeypatch.setenv("OPENROUTER_MODEL", "nvidia/example:free")
 
-    class FakeChatModel:
-        def with_structured_output(self, _schema):
-            raise GoogleGenerativeAIError("fake structured-output failure")
+    def respond(request):
+        assert request.method == "POST"
+        assert str(request.url) == "https://openrouter.ai/api/v1/chat/completions"
+        assert request.headers["authorization"] == "Bearer fake-key"
+        assert request.extensions["timeout"]["read"] == 35
+        assert request.extensions["timeout"]["connect"] == 5
+        body = json.loads(request.content)
+        assert body["model"] == "nvidia/example:free"
+        assert "reasoning" not in body
+        assert body["messages"][-1] == {"role": "user", "content": "prompt"}
+        assert body["response_format"]["type"] == "json_object"
+        assert body["provider"]["max_price"] == {"prompt": 0, "completion": 0}
+        assert "fake-key" not in str(body)
+        return httpx.Response(200, json={
+            "model": body["model"], "choices": [{"message": {"content": '{"summary":"Trip"}'}}],
+        })
 
-    monkeypatch.setattr(
-        llm_provider,
-        "ChatGoogleGenerativeAI",
-        lambda **_kwargs: FakeChatModel(),
-    )
+    mock_client(monkeypatch, respond)
+    model = provider.get_explanation_model()
+    assert await model.ainvoke("prompt") == ExplanationDraft(summary="Trip")
+    assert model.reported_model == "nvidia/example:free"
 
-    with pytest.raises(ExplanationProviderError, match="Gemini model setup failed"):
-        llm_provider.get_explanation_model()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [401, 403, 404, 429, 500, 503, 504])
+async def test_no_retry_or_error_leak(monkeypatch, code):
+    calls = []
+
+    def respond(request):
+        calls.append(request.method)
+        return httpx.Response(code, text="sensitive")
+
+    mock_client(monkeypatch, respond)
+    with pytest.raises(ProviderAPIError) as raised:
+        await provider.get_explanation_model().ainvoke("prompt")
+    assert raised.value.code == code and calls == ["POST"]
+    assert "sensitive" not in str(raised.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body,error", [
+    ("broken", ProviderAPIError), ("{}", ProviderAPIError),
+    ('{"choices":[]}', ProviderAPIError),
+    ('{"choices":[{"message":{"content":""}}]}', ProviderAPIError),
+    ('{"choices":[{"message":{"content":"not JSON"}}]}', ValidationError),
+    ('{"choices":[{"message":{"content":"{}"}}]}', ValidationError),
+])
+async def test_invalid_response(monkeypatch, body, error):
+    mock_client(monkeypatch, lambda request: httpx.Response(200, text=body))
+    with pytest.raises(error):
+        await provider.get_explanation_model().ainvoke("prompt")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [httpx.ReadTimeout, asyncio.CancelledError])
+async def test_timeout_or_cancellation(monkeypatch, error):
+    def respond(request):
+        raise error("interrupted")
+
+    mock_client(monkeypatch, respond)
+    with pytest.raises(error):
+        await provider.get_explanation_model().ainvoke("prompt")
+
+
+@pytest.mark.asyncio
+async def test_default_model_requests_short_response_and_logs_only_safe_counts(monkeypatch, caplog):
+    from app import latency
+    from app.explanation_store import LEASE_TTL
+    from app.itinerary_graph import MODEL_DEADLINE_SECONDS
+
+    monkeypatch.setattr(latency.logger, "handlers", [caplog.handler])
+    monkeypatch.setattr(latency.logger, "propagate", False)
+    monkeypatch.setattr(latency.logger, "level", 20)
+    calls = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        calls.append(body["model"])
+        assert body["reasoning"] == {"effort": "none"}
+        assert "one short sentence" in body["messages"][0]["content"]
+        assert request.extensions["timeout"] == dict(connect=5, write=5, read=35, pool=5)
+        assert 35 < MODEL_DEADLINE_SECONDS < LEASE_TTL.total_seconds()
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": '{"summary":"private response"}'}}],
+            "usage": {"prompt_tokens": 300, "completion_tokens": 30, "private": "hidden",
+                      "completion_tokens_details": {"reasoning_tokens": 0}},
+        })
+
+    mock_client(monkeypatch, respond)
+    await provider.get_explanation_model().ainvoke("private prompt")
+    assert calls == [provider.DEFAULT_MODEL]
+    events = {e["stage"]: e for e in (json.loads(r.getMessage()) for r in caplog.records
+                                     if r.name == "app.latency")}
+    assert events["trip.ai.graph.model.http"]["http_status"] == 200
+    counts = events["trip.ai.graph.model.decode"]
+    assert (counts["prompt_tokens"], counts["completion_tokens"], counts["reasoning_tokens"]) == (300, 30, 0)
+    for secret in ("fake-key", "private prompt", "private response", "hidden"):
+        assert secret not in caplog.text

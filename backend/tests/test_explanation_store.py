@@ -422,10 +422,25 @@ def test_fingerprint_and_lease_binding(context, inputs, store, explanation):
 
 
 @pytest.mark.parametrize("setting", [
-    "GEMINI_MODEL", "EXPLANATION_PROMPT_VERSION", "MATCHING_POLICY_VERSION", "EXPLANATION_VERSION",
+    "EXPLANATION_PROMPT_VERSION", "MATCHING_POLICY_VERSION", "EXPLANATION_VERSION",
 ])
 def test_version_change_invalidates_fingerprint(context, inputs, setting, monkeypatch):
     monkeypatch.setattr(storage, setting, "different")
+    assert ExplanationInputs.from_snapshot(context).fingerprint != inputs.fingerprint
+
+
+@pytest.mark.parametrize("field,value", [
+    ("places_discovery_status", "unavailable"), ("fuel_plan_status", "partial"),
+    ("itinerary_status", "selected"), ("validation_status", "repaired"),
+    ("combined_route_status", "incomplete"),
+])
+def test_each_outcome_changes_fingerprint(context, inputs, field, value):
+    changed = context.model_copy(update={field: value})
+    assert ExplanationInputs.from_snapshot(changed).fingerprint != inputs.fingerprint
+
+
+def test_model_changes_fingerprint(context, inputs, monkeypatch):
+    monkeypatch.setenv("OPENROUTER_MODEL", "nvidia/test-model:free")
     assert ExplanationInputs.from_snapshot(context).fingerprint != inputs.fingerprint
 
 

@@ -7,12 +7,9 @@ import json
 from pathlib import Path
 
 import httpx
-import httpx2
+from app.itinerary_graph import ProviderAPIError
 import pytest
 import pytest_asyncio
-from google.genai.errors import ServerError
-from langchain_core.exceptions import OutputParserException
-from langchain_google_genai.chat_models import GoogleAPIError, GoogleGenerativeAIError, GoogleTimeoutError
 
 from app import main, place_discovery, places as places_service, trip_planning
 from app import explanation_service as service, itinerary_graph, latency
@@ -119,7 +116,7 @@ def disable_live_ai_by_default(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "generate_trip_explanation", generate)
     monkeypatch.setattr(service, "get_explanation_model", lambda: pytest.fail("Unexpected model setup"))
     monkeypatch.setenv("TRAVELFREE_LLM_ENABLED", "false")
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
 
 
 @pytest.mark.asyncio
@@ -129,7 +126,7 @@ async def test_complete_response_maps_required_optional_stops_and_signed_detour(
     planned = result(
         places=[first, second],
         recommendations=[
-            recommendation(first, "required", -0.61),
+            replace(recommendation(first, "required", -0.61), detour_duration_seconds=-12),
             recommendation(second, "optional", 2.4),
         ],
         orchestration_warnings=["candidate warning"],
@@ -142,6 +139,7 @@ async def test_complete_response_maps_required_optional_stops_and_signed_detour(
     assert response.status_code == 200
     payload = response.json()
     assert payload["places_discovery_status"] == "available"
+    assert payload["combined_route_status"] == "not_assessed"
     assert payload["route"]["distance_km"] == 541.0
     assert payload["route"]["duration_minutes"] == 500.0
     assert payload["fuel_analysis"]["safe_range_km"] == 100.0
@@ -152,7 +150,7 @@ async def test_complete_response_maps_required_optional_stops_and_signed_detour(
     assert stops[0]["station"]["stop_id"] == "node/1"
     assert stops[0]["station"]["name"] == "Place 1"
     assert stops[0]["detour_distance_km"] == -0.61
-    assert stops[0]["detour_duration_seconds"] == 90.0
+    assert stops[0]["detour_duration_seconds"] == -12
     assert stops[0]["fuel_on_arrival_l"] == 8.5
     assert stops[0]["refill_assumption"] == "MVP assumption: refill to tank capacity."
     assert stops[0]["reason"] == "required stop test reason."
@@ -247,7 +245,7 @@ async def test_plan_never_calls_explanation_or_providers(monkeypatch, client, en
     monkeypatch.setattr(latency.logger, "handlers", [caplog.handler])
     monkeypatch.setattr(latency.logger, "propagate", False)
     monkeypatch.setenv("TRAVELFREE_LLM_ENABLED", enabled)
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     planned = enrichment_plan()
     monkeypatch.setattr(main, "run_trip_planning", lambda request: _return(planned))
 
@@ -414,6 +412,7 @@ async def test_unavailable_discovery_returns_explicit_partial_response(monkeypat
     assert response.status_code == 200
     payload = response.json()
     assert payload["places_discovery_status"] == "unavailable"
+    assert payload["combined_route_status"] == "not_assessed"
     assert payload["route"]["distance_km"] == 541.0
     assert payload["fuel_analysis"]["estimated_fuel_required_l"] == pytest.approx(541 / 20)
     assert payload["places"] == []
@@ -458,7 +457,11 @@ async def test_provider_errors_map_to_http_status(monkeypatch, client, error, st
     monkeypatch.setattr(main, "run_trip_planning", fail)
     response = await client.post("/api/trip/plan", json=request_body())
     assert response.status_code == status
-    assert response.json()["detail"] == str(error)
+    if status == 422:
+        assert response.json()["detail"] == str(error)
+    else:
+        assert str(error) not in response.json()["detail"]
+        assert response.json()["detail"].startswith(("OSRM", "Overpass"))
 
 
 @pytest.mark.asyncio
@@ -636,7 +639,7 @@ def enrichment_plan():
 @pytest.fixture
 def enrichment_env(tmp_path, monkeypatch):
     monkeypatch.setenv("TRAVELFREE_LLM_ENABLED", "true")
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     monkeypatch.setenv("TRAVELFREE_WIKIDATA_USER_AGENT", "TravelFree/0.1 (test@example.org)")
     monkeypatch.setenv("TRAVELFREE_ENRICHMENT_CACHE", str(tmp_path / "enrichment.sqlite3"))
     monkeypatch.delenv("TRAVELFREE_OSM_DATABASE", raising=False)
@@ -776,8 +779,8 @@ async def test_trip_latency_cold_warm_and_timeout(monkeypatch, client, enrichmen
         assert stages["trip.ai.batch.cache_read"] == 3
         assert stages["trip.ai.batch.cache_write"] == stages["trip.ai.batch.fetch.http"] == (3 if cold else 0)
         invocation = next(e for e in events if e["stage"] == "trip.ai.graph.model")
-        assert invocation["deadline_seconds"] == 20.0
-        assert invocation["provider_timeout_seconds"] == 15.0
+        assert invocation["deadline_seconds"] == 40.0
+        assert invocation["provider_timeout_seconds"] == 35.0
         assert invocation["outcome"] == ("success" if cold else "provider_timeout")
         if not cold:
             assert invocation["error_type"] == "TimeoutError"
@@ -786,8 +789,8 @@ async def test_trip_latency_cold_warm_and_timeout(monkeypatch, client, enrichmen
     assert len(calls) == 3
 
 
-def _wrapped_google_error(cause):
-    error = GoogleGenerativeAIError("private details")
+def _wrapped_provider_error(cause):
+    error = ConnectionError("private details")
     error.__cause__ = cause
     return error
 
@@ -795,17 +798,17 @@ def _wrapped_google_error(cause):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("error,outcome,status", [
     (None, "deadline_timeout", None),
-    (httpx2.ReadTimeout("private details"), "provider_timeout", None),
+    (httpx.ReadTimeout("private details"), "provider_timeout", None),
     (httpx.ConnectTimeout("private details"), "provider_timeout", None),
-    (GoogleTimeoutError("private details"), "provider_timeout", None),
-    (httpx2.ConnectError("private details"), "provider_error", None),
-    (GoogleAPIError(503, {"message": "private details"}), "provider_error", 503),
-    (GoogleAPIError(529, {}), "provider_error", 529),
-    (ServerError(500, {"message": "private details"}), "provider_error", 500),
-    (_wrapped_google_error(ServerError(504, {})), "provider_error", 504),
-    (_wrapped_google_error(_wrapped_google_error(ServerError(504, {}))), "provider_error", None),
-    (OutputParserException("private details"), "validation_error", None),
-    *((GoogleAPIError(code, {}), "provider_error", None) for code in (None, True, "503", 399, 600)),
+    (TimeoutError("private details"), "provider_timeout", None),
+    (httpx.ConnectError("private details"), "provider_error", None),
+    (ProviderAPIError(503), "provider_error", 503),
+    (ProviderAPIError(529), "provider_error", 529),
+    (ProviderAPIError(500), "provider_error", 500),
+    (_wrapped_provider_error(ProviderAPIError(504)), "provider_timeout", 504),
+    (_wrapped_provider_error(_wrapped_provider_error(ProviderAPIError(504))), "provider_error", None),
+    (itinerary_graph.ValidationError.from_exception_data("draft", []), "validation_error", None),
+    *((ProviderAPIError(code), "provider_error", None) for code in (None, True, "503", 399, 600)),
 ])
 async def test_model_failure_outcome_preserves_entire_plan(monkeypatch, client, caplog, error, outcome, status):
     monkeypatch.setattr(latency.logger, "handlers", [caplog.handler])
@@ -840,8 +843,8 @@ async def test_model_failure_outcome_preserves_entire_plan(monkeypatch, client, 
         assert "provider_http_status" not in invocation
     else:
         assert invocation["provider_http_status"] == status
-    assert invocation["deadline_seconds"] == (0.01 if error is None else 20.0)
-    assert invocation["provider_timeout_seconds"] == 15.0
+    assert invocation["deadline_seconds"] == (0.01 if error is None else 40.0)
+    assert invocation["provider_timeout_seconds"] == 35.0
     assert "private details" not in caplog.text
     assert "Trip context JSON" not in caplog.text
 
@@ -872,14 +875,14 @@ async def test_ambiguous_enrichment_is_not_sent_to_model(monkeypatch, client, en
 
 
 @pytest.mark.asyncio
-async def test_cache_and_provider_failure_preserve_plan_and_gemini_fallback(
+async def test_cache_and_provider_failure_preserve_plan_and_model_fallback(
     monkeypatch, client, enrichment_env, tmp_path,
 ):
     blocked = tmp_path / "not_a_directory"
     blocked.write_text("file", encoding="utf-8")
     monkeypatch.setenv("TRAVELFREE_ENRICHMENT_CACHE", str(blocked / "cache.sqlite3"))
     clients = install_enrichment_transport(monkeypatch, enrichment_plan(), lambda _: httpx.Response(404))
-    model = CapturingExplanation(error=GoogleGenerativeAIError("fake failure"))
+    model = CapturingExplanation(error=ConnectionError("fake failure"))
     monkeypatch.setattr(service, "get_explanation_model", lambda: model)
     response = await client.post("/api/trip/plan", json=request_body())
     assert response.status_code == 200
@@ -937,3 +940,98 @@ async def test_wikidata_client_initialization_failure_keeps_ai_flow(
     assert len(model.prompts) == 1
     payload = json.loads(model.prompts[0].split("Trip context JSON:\n", 1)[1])
     assert "place_enrichments" not in payload
+
+
+@pytest.mark.asyncio
+async def test_nonfinite_request_is_a_serializable_validation_error(client):
+    body = request_body()
+    body["vehicle"]["current_fuel_l"] = float("nan")
+    response = await client.post("/api/trip/plan", content=json.dumps(body),
+                                 headers={"content-type": "application/json"})
+    assert response.status_code == 422
+    assert "current_fuel_l" in response.text and "NaN" not in response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remaining,status", [(501, "complete"), (851, "partial")])
+async def test_measured_signed_fuel_detour_through_plan_and_snapshot(client, monkeypatch, remaining, status):
+    monkeypatch.setattr(trip_planning, "get_route", lambda *_: _return({**ROUTE, "waypoints": None}))
+    monkeypatch.setattr(trip_planning, "discover_places", lambda *_: _return([place(1, 0.08)]))
+    table = RouteTableResult(
+        distances_km=((40, 541), (0, remaining)),
+        durations_seconds=((2000, 30000), (0, 27988)), sources=(), destinations=(),
+    )
+    monkeypatch.setattr(trip_planning, "get_route_table", lambda *_: _return(table))
+    response = await client.post("/api/trip/plan", json=request_body())
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["fuel_plan_status"] == status
+    assert payload["validation_status"] == "valid"
+    assert payload["itinerary_status"] == "no_candidates"
+    assert payload["fuel_analysis"]["recommended_stops"][0]["detour_duration_seconds"] == -12
+    _, snapshot = main._resolve_snapshot(payload["explanation_context_id"])
+    assert snapshot.fuel_plan_status == status
+    assert snapshot.fuel_stops[0].detour_duration_seconds == -12
+    assert snapshot.places_discovery_status == "available"
+    assert snapshot.combined_route_status == "not_assessed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("distance,expected", [
+    (10.7999, "not_required"), (10.8, "not_required"), (10.8001, "unavailable"),
+])
+async def test_fractional_reserve_warning_uses_planner_decision(client, monkeypatch, distance, expected):
+    route = {**ROUTE, "distance_km": distance, "waypoints": None}
+    monkeypatch.setattr(trip_planning, "get_route", lambda *_: _return(route))
+    monkeypatch.setattr(trip_planning, "discover_places", lambda *_: _return([]))
+    body = request_body()
+    body["vehicle"].update(current_fuel_l=6.6, mileage_kmpl=18, tank_capacity_l=40)
+    response = await client.post("/api/trip/plan", json=body)
+    assert response.status_code == 200
+    data = response.json()
+    assert data["fuel_plan_status"] == expected
+    assert bool(data["fuel_analysis"]["warnings"]) == (expected != "not_required")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mileage", [1e-308, 1e308])
+async def test_overflowing_fuel_figures_return_422(client, monkeypatch, mileage):
+    monkeypatch.setattr(trip_planning, "get_route", lambda *_: _return(ROUTE))
+    monkeypatch.setattr(trip_planning, "discover_places", lambda *_: pytest.fail("Unexpected discovery"))
+    body = request_body()
+    body["vehicle"]["mileage_kmpl"] = mileage
+    response = await client.post("/api/trip/plan", json=body)
+    assert response.status_code == 422
+    assert "outside the supported range" in response.json()["detail"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remaining,expected,fuel", [(501, "repaired", "complete"), (851, "invalid", "partial")])
+async def test_recovery_reaches_api_snapshot_and_graph(client, monkeypatch, remaining, expected, fuel):
+    monkeypatch.setattr(trip_planning, "get_route", lambda *_: _return({**ROUTE, "waypoints": None}))
+    monkeypatch.setattr(trip_planning, "discover_places", lambda *_: _return([place(1, 0.08)]))
+    table = RouteTableResult(distances_km=((40, 541), (0, remaining)),
+                             durations_seconds=((2000, 30000), (0, 27988)), sources=(), destinations=())
+    monkeypatch.setattr(trip_planning, "get_route_table", lambda *_: _return(table))
+    planner = trip_planning.plan_fuel_stops
+
+    def duplicate(**kwargs):
+        original = planner(**kwargs)
+        return replace(original, recommendations=original.recommendations * 2, warnings=("stale",))
+
+    monkeypatch.setattr(trip_planning, "plan_fuel_stops", duplicate)
+    monkeypatch.setenv("TRAVELFREE_LLM_ENABLED", "true")
+    model = CapturingExplanation()
+    monkeypatch.setattr(service, "get_explanation_model", lambda: model)
+    planned = await client.post("/api/trip/plan", json=request_body())
+    payload = planned.json()
+    assert not model.prompts
+    assert len(payload["fuel_analysis"]["recommended_stops"]) == 1
+    assert "stale" not in payload["warnings"]
+    assert (await explain(client, planned)).status_code == 200
+    context = json.loads(model.prompts[0].split("Trip context JSON:\n")[1])
+    for data in (payload, context):
+        assert data["validation_status"] == expected
+        assert data["fuel_plan_status"] == fuel
+        assert data["combined_route_status"] == "not_assessed"
+    assert context["fuel_stops"] == payload["fuel_analysis"]["recommended_stops"]

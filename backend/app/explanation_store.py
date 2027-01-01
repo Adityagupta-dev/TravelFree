@@ -24,10 +24,10 @@ from app.itinerary_graph import (
     EXPLANATION_PROMPT_VERSION, ExplanationDraft, ExplanationValidationError,
     TripExplanationContext, validate_explanation,
 )
-from app.llm_provider import GEMINI_MODEL
+from app.llm_provider import openrouter_model
 from app.places import OSMPlace
 from app.schemas import (
-    ExplanationContextId, FuelStopResult, ItineraryResult, NonNegativeNumber,
+    PlanningOutcomes, ExplanationContextId, FuelStopResult, ItineraryResult, NonNegativeNumber,
     PlaceResult, TripExplanationResult, TripPlanRequest, TripPlanResponse,
 )
 
@@ -55,7 +55,7 @@ class StoredOSMPlace(PlaceResult):
         return OSMPlace(**self.model_dump(exclude={"wikidata_id"}), tags=tags)
 
 
-class StoredTripExplanationContext(BaseModel):
+class StoredTripExplanationContext(PlanningOutcomes):
     """Internal trusted data, never a request body."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -124,6 +124,7 @@ class StoredTripExplanationContext(BaseModel):
             ))
         # Dump nested objects to detach mutable lists and revalidate their contents.
         return cls.model_validate({
+            **response.model_dump(include=set(PlanningOutcomes.model_fields)),
             "schema_version": CONTEXT_VERSION,
             "origin": request.origin, "destination": request.destination,
             "route_distance_km": response.route.distance_km,
@@ -166,8 +167,8 @@ class ExplanationInputs:
         payload = {
             "snapshot": snapshot.model_dump(mode="json"),
             "enrichments": graph.model_dump(mode="json")["place_enrichments"],
-            "provider": "google-genai",
-            "model": GEMINI_MODEL,
+            "provider": "openrouter",
+            "model": openrouter_model(),
             "prompt_version": EXPLANATION_PROMPT_VERSION,
             "result_version": EXPLANATION_VERSION,
             "matching_policy": MATCHING_POLICY_VERSION,

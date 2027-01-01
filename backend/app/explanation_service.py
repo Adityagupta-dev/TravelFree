@@ -6,10 +6,7 @@ import logging
 import sys
 from contextlib import ExitStack
 
-from google.genai.errors import APIError
 import httpx
-import httpx2
-from langchain_core.exceptions import ModelTimeoutError
 from pydantic import ValidationError
 
 from app.enrichment import PlaceEnrichment
@@ -18,7 +15,8 @@ from app.explanation_store import (
     StoredTripExplanationContext,
 )
 from app.itinerary_graph import (
-    ExplanationModel, ExplanationProviderError, ExplanationValidationError,
+    ExplanationModel, ExplanationProviderError, ExplanationValidationError, ProviderAPIError,
+    ProviderConfigurationError,
     build_itinerary_explanation_graph,
 )
 from app.latency import count, timed
@@ -55,12 +53,22 @@ async def _prepare_inputs(snapshot: StoredTripExplanationContext, enrich: Enrich
 
 
 def _provider_failure(error: ExplanationProviderError) -> TripExplanationResponse:
+    if isinstance(error, ProviderConfigurationError):
+        reason = "invalid_model" if error.invalid_model else "provider_not_configured"
+        return TripExplanationResponse(status="unavailable", reason=reason)
     cause = error.__cause__
-    if isinstance(cause, (TimeoutError, ModelTimeoutError, httpx.TimeoutException, httpx2.TimeoutException)):
+    if isinstance(cause, (TimeoutError, httpx.TimeoutException)):
         return TripExplanationResponse(status="unavailable", reason="provider_timeout")
-    api_error = cause if isinstance(cause, APIError) else getattr(cause, "__cause__", None)
-    if isinstance(api_error, APIError) and getattr(api_error, "code", None) == 429:
-        return TripExplanationResponse(status="rate_limited", reason="provider_rate_limited")
+    api_error = cause if isinstance(cause, ProviderAPIError) else getattr(cause, "__cause__", None)
+    if isinstance(api_error, ProviderAPIError):
+        if api_error.code == 429:
+            return TripExplanationResponse(status="rate_limited", reason="provider_rate_limited")
+        reason = {
+            None: "invalid_provider_response", 401: "provider_authentication",
+            403: "provider_authentication", 404: "invalid_model",
+            408: "provider_timeout", 504: "provider_timeout",
+        }.get(api_error.code, "provider_error")
+        return TripExplanationResponse(status="unavailable", reason=reason)
     return TripExplanationResponse(status="unavailable", reason="provider_error")
 
 

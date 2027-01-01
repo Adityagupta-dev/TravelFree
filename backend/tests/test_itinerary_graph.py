@@ -3,7 +3,6 @@ from datetime import datetime, timezone
 import json
 
 import pytest
-from langchain_google_genai.chat_models import GoogleGenerativeAIError
 from pydantic import ValidationError
 
 from app.itinerary_graph import (
@@ -105,6 +104,8 @@ async def test_prompt_is_concise_grounded_and_includes_supplied_warnings():
     await build_itinerary_explanation_graph(model).ainvoke({"context": trip_context})
 
     prompt = model.prompts[0]
+    assert "Never claim the combined trip is verified or safe" in prompt
+    assert '"combined_route_status": "not_assessed"' in prompt
     assert "traveller-focused" in prompt
     assert "why a fuel stop is required or optional" in prompt
     assert "why a place may interest a traveller" in prompt
@@ -382,7 +383,7 @@ async def test_duplicate_stop_explanations_are_rejected():
 
 @pytest.mark.asyncio
 async def test_model_exception_is_propagated():
-    model_error = GoogleGenerativeAIError("fake model failed")
+    model_error = ConnectionError("fake model failed")
     graph = build_itinerary_explanation_graph(FakeModel(error=model_error))
 
     with pytest.raises(ExplanationProviderError, match="model invocation failed"):
@@ -430,7 +431,7 @@ async def test_graph_does_not_modify_original_trip_context():
 @pytest.mark.asyncio
 async def test_fake_model_runs_without_provider_key_or_external_call(monkeypatch):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     model = FakeModel()
     graph = build_itinerary_explanation_graph(model)
 
@@ -537,3 +538,38 @@ async def test_no_enrichment_preserves_original_prompt_shape():
     prompt = await _prompt_for(context())
     assert "place_enrichments" not in json.loads(prompt.split("Trip context JSON:\n", 1)[1])
     assert "Ground every descriptive claim in one of two evidence levels" in prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("claim", [
+    "The trip is fully verified.", "The fuel plan is complete.", "No fuel stops are required.",
+])
+async def test_partial_plan_rejects_explicit_overclaims(claim):
+    trip = context().model_copy(update={"fuel_plan_status": "partial"})
+    graph = build_itinerary_explanation_graph(FakeModel(response={"summary": claim}))
+    with pytest.raises(ExplanationValidationError):
+        await graph.ainvoke({"context": trip})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("comment", [
+    "Sandesh Chicken Centre is a cafe with no supplied enrichment facts beyond its category.",
+    "No additional details were provided in the metadata.",
+    "The supplied data only describes a cafe.",
+])
+async def test_omit_source_commentary_but_keep_useful_advice(comment):
+    model = FakeModel({"summary": "Plan a fuel stop.", "stop_explanations": [
+        {"stop_id": "node/101", "explanation": comment},
+        {"stop_id": "way/202", "explanation": "Confirm fuel availability before relying on this stop."},
+    ]})
+    result = (await build_itinerary_explanation_graph(model).ainvoke({"context": context()}))["result"]
+    assert result.referenced_stop_ids == ["way/202"]
+    assert [item.stop_id for item in result.stop_explanations] == ["way/202"]
+    assert "Omit stops" in model.prompts[0]
+
+
+@pytest.mark.asyncio
+async def test_internal_commentary_cannot_become_summary():
+    model = FakeModel({"summary": "No enrichment facts beyond its category."})
+    with pytest.raises(ExplanationValidationError):
+        await build_itinerary_explanation_graph(model).ainvoke({"context": context()})

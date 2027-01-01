@@ -51,7 +51,7 @@ async def test_collection_is_request_local_and_propagates_to_threads():
 async def test_endpoint_opt_in_reports_real_stages_without_changing_body(tmp_path, monkeypatch):
     monkeypatch.setenv("TRAVELFREE_EXPLANATION_CACHE", str(tmp_path / "contexts.sqlite"))
     monkeypatch.setenv("TRAVELFREE_LLM_ENABLED", "false")
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     geometry = {"type": "LineString", "coordinates": [[72.88, 19.07], [73.08, 19.27]]}
     route = {"geometry": geometry, "distance_km": 35, "duration_minutes": 60,
              "duration_seconds": 3600}

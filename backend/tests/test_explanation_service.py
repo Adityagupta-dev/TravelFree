@@ -6,9 +6,8 @@ import sqlite3
 import threading
 
 import httpx
+from app.itinerary_graph import ProviderAPIError
 import pytest
-from google.genai.errors import APIError
-from langchain_google_genai.chat_models import GoogleGenerativeAIError
 
 from app import explanation_service as service, explanation_store as storage, itinerary_graph
 from app.enrichment import PlaceEnrichment
@@ -29,7 +28,7 @@ GOOD = {"summary": "A coastal drive.", "stop_explanations": [
 def offline(monkeypatch):
     monkeypatch.setenv("TRAVELFREE_LLM_ENABLED", "true")
     monkeypatch.setenv("TRAVELFREE_AI_DAILY_BUDGET", "5")
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.setattr(storage, "_now", lambda: NOW)
 
     async def deny_http(*args, **kwargs):
@@ -202,14 +201,18 @@ async def test_simultaneous_requests(snapshot, store):
 
 
 def wrapped_rate_limit():
-    error = GoogleGenerativeAIError("private details")
-    error.__cause__ = APIError(429, {})
+    error = ConnectionError("private details")
+    error.__cause__ = ProviderAPIError(429)
     return error
 
 
 @pytest.mark.parametrize("output,status,reason", [
-    (APIError(504, {"message": "private details"}), "unavailable", "provider_error"),
-    (APIError(429, {}), "rate_limited", "provider_rate_limited"),
+    (ProviderAPIError(504), "unavailable", "provider_timeout"),
+    (ProviderAPIError(401), "unavailable", "provider_authentication"),
+    (ProviderAPIError(404), "unavailable", "invalid_model"),
+    (ProviderAPIError(503), "unavailable", "provider_error"),
+    (ProviderAPIError(), "unavailable", "invalid_provider_response"),
+    (ProviderAPIError(429), "rate_limited", "provider_rate_limited"),
     (wrapped_rate_limit(), "rate_limited", "provider_rate_limited"),
     (httpx.ReadTimeout("private details"), "unavailable", "provider_timeout"),
     ({"summary": "Trip 42"}, "unavailable", "invalid_model_output"),
