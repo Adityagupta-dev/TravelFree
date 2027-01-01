@@ -6,7 +6,9 @@ from typing import Sequence
 
 from app.geo import batch_route_progress_km
 from app.places import OSMPlace
-from app.routing import RouteTableResult, calculate_detour_distance, calculate_detour_duration
+from app.routing import (
+    RouteTableResult, calculate_detour_distance, calculate_detour_duration, trusted_road_snap,
+)
 from app.schemas import ItineraryResult, ItineraryStop
 
 MAX_NON_FUEL_ITINERARY_STOPS = 5
@@ -147,6 +149,9 @@ def attach_table_detours(
     table: RouteTableResult,
     original_route_distance_km: float,
     original_route_duration_seconds: float,
+    *,
+    origin: tuple[float, float],
+    destination: tuple[float, float],
 ) -> tuple[list[ItineraryCandidate], list[str]]:
     """Map OSRM matrix cells to individual candidate detour measurements.
 
@@ -161,8 +166,16 @@ def attach_table_detours(
     if candidate_count == 0:
         return [], []
 
+    # Every detour uses both endpoints. Do not guess indices in a truncated table.
+    if (len(table.sources) != candidate_count + 1 or len(table.destinations) != candidate_count + 1
+            or not trusted_road_snap(origin, table.sources[0].location, table.sources[0].snap_distance_m)
+            or not trusted_road_snap(destination, table.destinations[-1].location,
+                                     table.destinations[-1].snap_distance_m)):
+        return [], ["Road positions for the itinerary could not be verified."]
+
     measured: list[ItineraryCandidate] = []
     warnings: list[str] = []
+    rejected = 0
     destination_column = candidate_count
     for index, candidate in enumerate(candidates, start=1):
         origin_column = index - 1
@@ -179,6 +192,17 @@ def attach_table_detours(
             )
             continue
 
+        # Both entries represent the same submitted point. Individually plausible
+        # snaps on opposite roads must not be spliced into one detour.
+        point = (candidate.place.longitude, candidate.place.latitude)
+        incoming = table.destinations[origin_column]
+        outgoing = table.sources[index]
+        if (not trusted_road_snap(point, incoming.location, incoming.snap_distance_m)
+                or not trusted_road_snap(point, outgoing.location, outgoing.snap_distance_m)
+                or incoming.location != outgoing.location):
+            rejected += 1
+            continue
+
         origin_distance, origin_duration, destination_distance, destination_duration = values
         via_distance = origin_distance + destination_distance
         via_duration = origin_duration + destination_duration
@@ -192,6 +216,9 @@ def attach_table_detours(
                 via_duration, original_route_duration_seconds
             ),
         ))
+    if rejected:
+        noun = "visit" if rejected == 1 else "visits"
+        warnings.append(f"Skipped {rejected} possible {noun} because road access could not be verified.")
     return measured, warnings
 
 
@@ -247,7 +274,7 @@ def build_measured_itinerary(
     if selected:
         summary = (
             f"Balanced itinerary with {len(selected)} non-fuel stops ordered by route progress. "
-            "Each listed detour was measured individually; combined multi-stop detour was not evaluated."
+            "Each listed detour is measured separately against the original route."
         )
     else:
         summary = "No non-fuel candidates passed individual OSRM detour validation."

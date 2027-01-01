@@ -588,3 +588,101 @@ async def test_network_error_details_are_private(monkeypatch, caplog):
     with pytest.raises(routing.RoutingUnavailableError) as caught:
         await routing.get_route("Mumbai", "Panaji")
     assert "private network information" not in str(caught.value) + caplog.text
+
+
+def ordered_payload():
+    return {
+        "code": "Ok",
+        "routes": [{"distance": 3500, "duration": 420, "legs": [
+            {"distance": 1250, "duration": 120}, {"distance": 2250, "duration": 300},
+        ]}],
+        "waypoints": [{"location": [lon, 18], "distance": 1} for lon in (72, 73, 74)],
+    }
+
+
+@pytest.mark.asyncio
+async def test_ordered_route_uses_one_route_request_and_preserves_leg_order(monkeypatch):
+    client = MockClient(response=MockResponse(ordered_payload()))
+    monkeypatch.setattr(routing.httpx, "AsyncClient", lambda **kw: client)
+    result = await routing.get_ordered_route_distances([(72, 18), (73, 18), (74, 18)])
+    assert result == (1.25, 2.25)
+    assert client.request == (f"{routing.OSRM_URL}/72.0,18.0;73.0,18.0;74.0,18.0",
+                              {"overview": "false", "alternatives": "false", "steps": "false"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mutation", [
+    lambda p: p.update(code="NoRoute"), lambda p: p.update(routes=[]),
+    lambda p: p["routes"][0]["legs"].pop(), lambda p: p["waypoints"].pop(),
+    lambda p: p["routes"][0].update(distance=4500),
+    lambda p: p["waypoints"][1].update(location=[0, 91]),
+    lambda p: p["routes"][0]["legs"][0].update(distance=False),
+    lambda p: p["routes"][0]["legs"][0].update(distance=-1),
+    lambda p: p["routes"][0]["legs"][1].update(duration=float("nan")),
+    lambda p: p["routes"][0]["legs"][1].update(distance=None),
+])
+async def test_reject_inconsistent_ordered_route(monkeypatch, mutation):
+    payload = ordered_payload()
+    mutation(payload)
+    monkeypatch.setattr(routing.httpx, "AsyncClient", lambda **kw: MockClient(MockResponse(payload)))
+    with pytest.raises(routing.RoutingMalformedResponseError):
+        await routing.get_ordered_route_distances([(72, 18), (73, 18), (74, 18)])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [httpx.ReadTimeout("private"), httpx.ConnectError("private"), OSError("private")])
+async def test_ordered_route_transport_failure_is_sanitized(monkeypatch, error):
+    monkeypatch.setattr(routing.httpx, "AsyncClient", lambda **kw: MockClient(error=error))
+    with pytest.raises(routing.RoutingUnavailableError) as caught:
+        await routing.get_ordered_route_distances([(72, 18), (73, 18)])
+    assert "private" not in str(caught.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mutation", [
+    lambda w: w.reverse(),
+    lambda w: w[1].update(location=[73.002, 18], distance=212),
+    lambda w: w[1].update(location=[73.001, 18], distance=1),
+    lambda w: w[1].update(distance=151),
+    lambda w: w[1].update(location=[73.00145, 18], distance=150),
+])
+async def test_reject_untrusted_ordered_snaps(monkeypatch, mutation):
+    payload = ordered_payload()
+    mutation(payload["waypoints"])
+    monkeypatch.setattr(routing.httpx, "AsyncClient", lambda **kw: MockClient(MockResponse(payload)))
+    with pytest.raises(routing.RoutingMalformedResponseError):
+        await routing.get_ordered_route_distances([(72, 18), (73, 18), (74, 18)])
+
+
+@pytest.mark.asyncio
+async def test_ordered_nearby_road_snap_is_allowed(monkeypatch):
+    payload = ordered_payload()
+    payload["waypoints"][1].update(location=[73.0005, 18], distance=53)
+    monkeypatch.setattr(routing.httpx, "AsyncClient", lambda **kw: MockClient(MockResponse(payload)))
+    assert await routing.get_ordered_route_distances([(72, 18), (73, 18), (74, 18)]) == (1.25, 2.25)
+
+
+@pytest.mark.asyncio
+async def test_decimal_metres_consistent_across_route_table_and_legs(monkeypatch):
+    response = valid_response()
+    response.payload["routes"][0]["distance"] = 70000.3
+    monkeypatch.setattr(routing.httpx, "AsyncClient", lambda **kw: MockClient(response))
+    base = await routing.get_route("Mumbai", "Panaji")
+    assert base["distance_km"] == 70.0003
+
+    table = valid_table_payload()
+    table["distances"][0] = [70000.3, 139999.7, None]
+    parsed = routing.parse_route_table_response(table, source_count=2, destination_count=3)
+    assert parsed.distances_km[0] == (70.0003, 139.9997, None)
+
+    payload = ordered_payload()
+    payload["routes"][0].update(distance=139999.7, legs=[
+        {"distance": 70000.3, "duration": 120}, {"distance": 69999.4, "duration": 300},
+    ])
+    response = MockResponse(payload)
+    points = [(72, 18), (73, 18), (74, 18)]
+    assert await routing.get_ordered_route_distances(points) == (70.0003, 69.9994)
+    via = await routing.get_route_distance_via_stop(*points)
+    assert via.distance_km == 139.9997
+    assert via.origin_to_station_distance_km == 70.0003
+    assert via.station_to_destination_distance_km == 69.9994

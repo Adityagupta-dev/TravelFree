@@ -3,8 +3,10 @@
 import logging
 import math
 from dataclasses import dataclass
+from decimal import Decimal
 
 import httpx
+from pyproj import Geod
 
 from app.geo import validate_coordinate as _validate_coordinate, validate_route_geometry
 
@@ -14,6 +16,9 @@ logger = logging.getLogger(__name__)
 OSRM_URL = "https://router.project-osrm.org/route/v1/driving"
 OSRM_TABLE_URL = "https://router.project-osrm.org/table/v1/driving"
 TIMEOUT_SECONDS = 10.0
+# Shared by itinerary Table selection and independent ordered route replay.
+MAX_ORDERED_SNAP_M = 150.0
+_GEOD = Geod(ellps="WGS84")
 
 # Coordinates use OSRM's longitude,latitude order.
 LOCATIONS = {
@@ -88,6 +93,12 @@ def resolve_location(name: str) -> tuple[float, float]:
     return LOCATIONS[canonical]
 
 
+def _metres_to_km(metres: float) -> float:
+    # Shift the decimal point before rounding to a kilometre float. Binary
+    # division can turn 70000.3 m into 70.00030000000001 km at exact reserve.
+    return float(Decimal(str(metres)).scaleb(-3))
+
+
 async def get_route(origin: str, destination: str) -> dict:
     start = resolve_location(origin)
     end = resolve_location(destination)
@@ -134,7 +145,7 @@ async def get_route(origin: str, destination: str) -> dict:
         raise RoutingMalformedResponseError("OSRM returned a malformed route response.") from exc
 
     return {
-        "distance_km": distance_m / 1000,
+        "distance_km": _metres_to_km(distance_m),
         "duration_minutes": duration_s / 60,
         "duration_seconds": duration_s,
         "geometry": geometry,
@@ -179,7 +190,7 @@ def _parse_table_cell(value, label: str, *, metres_to_km: bool = False) -> float
     if not math.isfinite(number) or number < 0:
         raise ValueError(f"{label} must be finite and non-negative")
     if metres_to_km:
-        number /= 1000
+        number = _metres_to_km(number)
     return number
 
 
@@ -348,11 +359,68 @@ def _parse_leg(leg: dict, name: str) -> tuple[float, float]:
         if value < 0:
             raise ValueError(f"{name} leg {label} must be non-negative")
 
-    distance_km = float(distance_m) / 1000
+    distance_km = _metres_to_km(float(distance_m))
     duration_seconds = float(duration_seconds)
     if not math.isfinite(distance_km) or not math.isfinite(duration_seconds):
         raise ValueError(f"{name} leg distance and duration must be finite")
     return distance_km, duration_seconds
+
+
+def trusted_road_snap(
+    requested: tuple[float, float], snapped: tuple[float, float], reported_m: float | None,
+) -> bool:
+    """Check a parsed waypoint against its original longitude/latitude pair."""
+    if reported_m is None or not 0 <= reported_m <= MAX_ORDERED_SNAP_M:
+        return False
+    _, _, actual_m = _GEOD.inv(*requested, *snapped)
+    # Allow coordinate rounding and spherical vs ellipsoidal distances.
+    return actual_m <= MAX_ORDERED_SNAP_M and math.isclose(
+        actual_m, reported_m, rel_tol=0.01, abs_tol=2.0,
+    )
+
+
+async def get_ordered_route_distances(
+    coordinates: list[tuple[float, float]],
+) -> tuple[float, ...]:
+    """Measure one driving route in input order. Return kilometres per adjacent pair."""
+    if len(coordinates) < 2:
+        raise ValueError("An ordered route requires at least two coordinates")
+    points = [_validate_coordinate("route position", point) for point in coordinates]
+    path = ";".join(f"{lon},{lat}" for lon, lat in points)
+    try:
+        async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS) as client:
+            response = await client.get(
+                f"{OSRM_URL}/{path}",
+                params={"overview": "false", "alternatives": "false", "steps": "false"},
+            )
+            response.raise_for_status()
+    except (httpx.HTTPError, OSError) as exc:
+        raise RoutingUnavailableError("OSRM combined route unavailable.") from exc
+
+    try:
+        data = response.json()
+        if not isinstance(data, dict) or data.get("code") != "Ok":
+            raise ValueError("No usable driving route")
+        routes, waypoints = data["routes"], data["waypoints"]
+        if not isinstance(routes, list) or len(routes) != 1:
+            raise ValueError("Expected one ordered route")
+        if not isinstance(waypoints, list) or len(waypoints) != len(points):
+            raise ValueError("Incomplete waypoint list")
+        for index, waypoint in enumerate(waypoints):
+            snapped, reported_m = _parse_waypoint(waypoint, str(index))
+            if not trusted_road_snap(points[index], snapped, reported_m):
+                raise ValueError("Untrusted ordered waypoint snap")
+        legs = routes[0]["legs"]
+        if not isinstance(legs, list) or len(legs) != len(points) - 1:
+            raise ValueError("Incomplete leg list")
+        distances = tuple(_parse_leg(leg, str(i))[0] for i, leg in enumerate(legs))
+        total, _ = _parse_leg(routes[0], "total")
+        # OSRM rounds individual legs and route totals separately to decimetres.
+        if not math.isclose(math.fsum(distances), total, rel_tol=0, abs_tol=0.0001 * len(points)):
+            raise ValueError("Inconsistent route distance")
+        return distances
+    except (ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
+        raise RoutingMalformedResponseError("OSRM returned an invalid combined route.") from exc
 
 
 async def get_route_distance_via_stop(
@@ -403,7 +471,7 @@ async def get_route_distance_via_stop(
         distance_m = route["distance"]
         if isinstance(distance_m, bool):
             raise ValueError("distance must be numeric")
-        distance_km = float(distance_m) / 1000
+        distance_km = _metres_to_km(float(distance_m))
         if not math.isfinite(distance_km) or distance_km < 0:
             raise ValueError("distance must be finite and non-negative")
         duration_s_raw = route["duration"]

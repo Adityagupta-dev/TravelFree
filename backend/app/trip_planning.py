@@ -1,12 +1,15 @@
 """Orchestration for route discovery and deterministic fuel-stop planning."""
 
-from dataclasses import dataclass, field
+import asyncio
 from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+from itertools import pairwise
 import logging
 import math
 from types import MappingProxyType
 from time import perf_counter
 
+from app.combined_route import CombinedAssessment, assess_combined_route, ordered_stops, recovery_candidate
 from app.fuel import (
     SUPPORTED_FUEL_TYPES,
     UNSUPPORTED_FUEL_WARNING,
@@ -32,7 +35,7 @@ from app.geo import (
     route_progress_km,
 )
 from app.place_discovery import LocalPlacesCoverageError, LocalPlacesUnavailableError, discover_places
-from app.plan_validation import PlanningEvidence, capture_identity, distinct_places, validate_plan
+from app.plan_validation import PlanningEvidence, capture_identity, checked_visits, distinct_places, validate_plan
 from app.performance import measure_stage
 from app.places import OSMPlace, OverpassUnavailableError
 from app.routing import (
@@ -40,14 +43,20 @@ from app.routing import (
     RoutingError,
     calculate_detour_distance,
     calculate_detour_duration,
+    TIMEOUT_SECONDS,
+    get_ordered_route_distances,
     get_route,
     get_route_table,
     resolve_location,
 )
-from app.schemas import ItineraryResult, ItineraryStatus, PlacesDiscoveryStatus, PlanValidationStatus, TripPlanRequest
+from app.schemas import (
+    MAX_RECOVERY_ATTEMPTS, ItineraryResult, ItineraryStatus, PlacesDiscoveryStatus,
+    PlanValidationStatus, RemovedVisit, TripPlanRequest,
+)
 
 
 MAX_FUEL_STATION_CANDIDATES = 10
+RECOVERY_TIMEOUT_SECONDS = 10.0
 logger = logging.getLogger(__name__)
 
 
@@ -82,6 +91,7 @@ class TripPlanningResult:
     itinerary: ItineraryResult = field(default_factory=ItineraryResult)
     validation_status: PlanValidationStatus = "invalid"
     itinerary_status: ItineraryStatus = "unavailable"
+    combined: CombinedAssessment = CombinedAssessment("not_assessed")
 
 
 def _coordinate_from_waypoint(route: dict, index: int) -> tuple[float, float] | None:
@@ -253,6 +263,7 @@ async def plan_trip(request: TripPlanRequest) -> TripPlanningResult:
     request_counts = {
         "original_route": 0,
         "route_table": 0,
+        "combined_route": 0,
     }
     try:
         return await _run_trip_planning(request, request_counts)
@@ -260,11 +271,92 @@ async def plan_trip(request: TripPlanRequest) -> TripPlanningResult:
         logger.info(
             "trip_planning total_duration_seconds=%.6f "
             "osrm_requests_original_route=%d "
-            "osrm_requests_route_table=%d",
+            "osrm_requests_route_table=%d osrm_requests_combined_route=%d",
             perf_counter() - started,
             request_counts["original_route"],
             request_counts["route_table"],
+            request_counts["combined_route"],
         )
+
+
+async def _measure_combined_route(
+    request: TripPlanRequest, itinerary: ItineraryResult, fuel: SequentialFuelPlan,
+    validation: PlanValidationStatus, origin: tuple[float, float], destination: tuple[float, float],
+    request_counts: dict[str, int],
+) -> CombinedAssessment:
+    """Measure one exact stop sequence without reusing distances from other routes."""
+    if fuel.status == "unsupported":
+        return CombinedAssessment("not_assessed", "unsupported")
+    if validation not in ("valid", "repaired") or fuel.status not in ("complete", "not_required"):
+        return CombinedAssessment("not_assessed", "invalid_plan")
+    if not itinerary.stops:
+        return CombinedAssessment("not_assessed", "no_visits")
+
+    try:
+        order = ordered_stops(itinerary, fuel)
+    except ValueError:
+        return CombinedAssessment("not_assessed", "invalid_plan")
+    points = {stop.stop_id: (stop.longitude, stop.latitude) for stop in itinerary.stops}
+    points.update({rec.station.stop_id: (rec.station.longitude, rec.station.latitude)
+                   for rec in fuel.recommendations if rec.stop_kind == "required"})
+    coordinates = [origin, *(points[key] for key in order[1:-1]), destination]
+    request_counts["combined_route"] += 1
+    with _timed_stage("combined_route", osrm_requests=1, legs=len(order) - 1,
+                      attempt=request_counts["combined_route"]) as metrics:
+        try:
+            async with asyncio.timeout(TIMEOUT_SECONDS):
+                distances = await get_ordered_route_distances(coordinates)
+        except (RoutingError, TimeoutError) as exc:
+            metrics.update(error_type=type(exc).__name__, status="not_assessed")
+            return CombinedAssessment("not_assessed", "missing_measurement")
+        if len(distances) != len(order) - 1:
+            metrics["status"] = "not_assessed"
+            return CombinedAssessment("not_assessed", "missing_measurement")
+        legs = dict(zip(pairwise(order), distances, strict=True))
+        assessment = assess_combined_route(request, itinerary, fuel, validation, legs)
+        metrics["status"] = assessment.status
+        return assessment
+
+
+async def _recover_combined_route(
+    evidence: PlanningEvidence, itinerary: ItineraryResult, fuel: SequentialFuelPlan,
+    assessment: CombinedAssessment, origin: tuple[float, float], destination: tuple[float, float],
+    request_counts: dict[str, int],
+) -> tuple[ItineraryResult, CombinedAssessment] | None:
+    """Keep cumulative edits private until a full measured replay succeeds."""
+    def record(outcome: str) -> None:
+        logger.info("trip_planning combined_recovery=%s", outcome)
+
+    budget = asyncio.timeout(RECOVERY_TIMEOUT_SECONDS)
+    try:
+        async with budget:
+            for _ in range(MAX_RECOVERY_ATTEMPTS):
+                if assessment.reason != "reserve_violation" or not assessment.failed_leg:
+                    record("invalid_assessment")
+                    return None
+                candidate = recovery_candidate(itinerary, fuel, assessment.failed_leg)
+                if candidate is None:
+                    record("no_eligible_visit")
+                    return None
+                if checked_visits(evidence, candidate) != candidate:
+                    record("invalid_candidate")
+                    return None
+                assessment = await _measure_combined_route(
+                    evidence.request, candidate, fuel, "repaired", origin, destination, request_counts,
+                )
+                if assessment.status == "verified":
+                    record("recovered")
+                    return candidate, assessment
+                if assessment.status == "not_assessed":
+                    record("measurement_unavailable")
+                    return None
+                itinerary = candidate
+            record("attempts_exhausted")
+    except TimeoutError:
+        if not budget.expired():
+            raise
+        record("deadline_exceeded")
+    return None
 
 
 async def _run_trip_planning(
@@ -386,6 +478,8 @@ async def _run_trip_planning(
                 itinerary_table,
                 route["distance_km"],
                 route["duration_seconds"],
+                origin=origin,
+                destination=destination,
             )
             itinerary_warnings.extend(table_warnings)
             itinerary, over_limit_count = build_measured_itinerary(
@@ -560,7 +654,42 @@ async def _run_trip_planning(
     elif proposed_visits:
         # A rejected selection is different from a measured shortlist over the detour limit.
         itinerary_status = "unavailable"
+    with measure_stage("combined_route_assessment"):
+        combined = await _measure_combined_route(
+            request, itinerary, fuel_plan, validation_status, origin, destination, request_counts,
+        )
+        if combined.status == "incomplete":
+            original = itinerary
+            before = request_counts["combined_route"]
+            recovered = await _recover_combined_route(
+                evidence, itinerary, fuel_plan, combined, origin, destination, request_counts,
+            )
+            if recovered is not None:
+                itinerary, combined = recovered
+                removed = len(original.stops) - len(itinerary.stops)
+                visits = "visit" if removed == 1 else "visits"
+                validation_status = "repaired"
+                issues.append(
+                    f"Removed {removed} sightseeing {visits} to preserve the fuel reserve. "
+                    "Required fuel stops are unchanged."
+                )
+            retained = {s.stop_id for s in itinerary.stops}
+            removed_stops = [RemovedVisit(stop_id=s.stop_id, name=s.name)
+                             for s in original.stops if s.stop_id not in retained]
+            assert combined.details is not None  # Both verified and incomplete replays carry assumptions.
+            combined = replace(combined, details=combined.details.model_copy(update={
+                "recovery_attempts": request_counts["combined_route"] - before,
+                "removed_stops": removed_stops,
+            }))
+    if combined.status == "incomplete":
+        issues.append(
+            "The route with sightseeing stops would fall below the fuel reserve. "
+            "Review the stops and refuelling plan before travelling."
+        )
+    elif combined.reason == "missing_measurement":
+        issues.append("Driving distances with sightseeing stops could not be verified.")
     return TripPlanningResult(
+        combined=combined,
         validation_status=validation_status,
         itinerary_status=itinerary_status,
         route=route,

@@ -8,7 +8,7 @@ TIMING_HEADER = "X-TravelFree-Stage-Timings"
 STAGES = (
     "original_route_retrieval", "sqlite_bbox_query", "corridor_filtering",
     "osrm_table_request", "fuel_candidate_preparation", "fuel_planner_execution",
-    "response_construction",
+    "combined_route_assessment", "response_construction",
     "response_place_selection", "response_selection_route_projection",
     "response_selection_point_projection",
     "response_selection_progress", "response_selection_sort", "response_stop_models",

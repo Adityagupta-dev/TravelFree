@@ -226,7 +226,8 @@ def _build_trip_response(result) -> TripPlanResponse:
             fuel_plan_status=result.fuel_plan.status,
             itinerary_status=result.itinerary_status,
             validation_status=result.validation_status,
-            combined_route_status="not_assessed",
+            combined_route_status=result.combined.status,
+            combined_route=result.combined.details,
             route=RouteResult(
                 distance_km=result.route["distance_km"],
                 duration_minutes=result.route["duration_minutes"],

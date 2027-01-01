@@ -203,7 +203,41 @@ class PlanningOutcomes(BaseModel):
     combined_route_status: Literal["not_assessed", "verified", "incomplete"] = "not_assessed"
 
 
+MAX_RECOVERY_ATTEMPTS = 2
+
+
+class RemovedVisit(BaseModel):
+    stop_id: str
+    name: str | None
+
+
+class CombinedFuelAssumptions(BaseModel):
+    mileage_kmpl: FiniteNumber = Field(gt=0)
+    tank_capacity_l: FiniteNumber = Field(gt=0)
+    initial_fuel_l: NonNegativeNumber
+    reserve_fraction: FiniteNumber = Field(ge=0, lt=1)
+    reserve_l: NonNegativeNumber
+    refill_policy: Literal["full_at_required_stops"] = "full_at_required_stops"
+    optional_refills_included: bool = Field(strict=True)
+
+    @model_validator(mode="after")
+    def check_fuel_inputs(self):
+        if self.initial_fuel_l > self.tank_capacity_l:
+            raise ValueError("Initial fuel exceeds tank capacity")
+        if not math.isclose(self.reserve_l, self.tank_capacity_l * self.reserve_fraction, rel_tol=1e-14):
+            raise ValueError("Reserve does not match tank capacity and reserve fraction")
+        return self
+
+
+class CombinedRouteDetails(BaseModel):
+    verified_distance_km: NonNegativeNumber | None
+    fuel_assumptions: CombinedFuelAssumptions
+    recovery_attempts: int = Field(default=0, ge=0, le=MAX_RECOVERY_ATTEMPTS, strict=True)
+    removed_stops: list[RemovedVisit] = Field(default_factory=list)
+
+
 class TripPlanResponse(PlanningOutcomes):
+    combined_route: CombinedRouteDetails | None = None
     route: RouteResult
     fuel_analysis: FuelAnalysis
     places_discovery_status: PlacesDiscoveryStatus
@@ -212,3 +246,30 @@ class TripPlanResponse(PlanningOutcomes):
     ai_explanation: TripExplanationResult | None = None
     explanation_context_id: ExplanationContextId | None = Field(default=None, repr=False)
     warnings: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def check_combined_route(self):
+        details = self.combined_route
+        if (details is None) != (self.combined_route_status == "not_assessed"):
+            raise ValueError("Only assessed routes have combined route details")
+        if details is not None:
+            verified = self.combined_route_status == "verified"
+            if verified != (details.verified_distance_km is not None):
+                raise ValueError("Only verified routes have a combined distance")
+            if (self.validation_status not in ("valid", "repaired")
+                    or self.fuel_plan_status not in ("complete", "not_required")
+                    or self.itinerary_status != "selected" or not self.itinerary.stops):
+                raise ValueError("Combined assessment requires validated fuel and visits")
+            if details.fuel_assumptions.optional_refills_included:
+                raise ValueError("Combined routes exclude optional refills")
+            required = any(s.stop_kind == "required" for s in self.fuel_analysis.recommended_stops)
+            if required != (self.fuel_plan_status == "complete"):
+                raise ValueError("Fuel status disagrees with required refills")
+            removed = {s.stop_id for s in details.removed_stops}
+            retained = {s.stop_id for s in self.itinerary.stops}
+            retained.update(s.station.stop_id for s in self.fuel_analysis.recommended_stops)
+            if (len(removed) != len(details.removed_stops) or removed & retained
+                    or (verified and len(removed) != details.recovery_attempts)
+                    or (removed and (not verified or self.validation_status != "repaired"))):
+                raise ValueError("Removed stops must match the verified recovery")
+        return self

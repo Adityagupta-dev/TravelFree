@@ -316,3 +316,46 @@ def test_request_must_use_real_finite_numbers(field, value):
     (vehicle if field in vehicle else preferences)[field] = value
     with pytest.raises(ValidationError):
         TripPlanRequest(origin="Mumbai", destination="Panaji", vehicle=vehicle, preferences=preferences)
+
+
+def combined_response():
+    data = valid_trip_response()
+    data.update(
+        validation_status="repaired", fuel_plan_status="complete", itinerary_status="selected",
+        itinerary={"stops": [dict(stop_id="node/1", category="cafe", sequence=1,
+                                  latitude=18, longitude=73, route_progress_km=100)]},
+        combined_route_status="verified",
+        combined_route=dict(verified_distance_km=550, recovery_attempts=1,
+                            removed_stops=[dict(stop_id="node/2", name=None)],
+                            fuel_assumptions=dict(initial_fuel_l=20, tank_capacity_l=40,
+                                                  mileage_kmpl=15, reserve_fraction=.15, reserve_l=6,
+                                                  optional_refills_included=False)),
+    )
+    return data
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda p: p.update(validation_status="invalid"),
+    lambda p: p.update(validation_status="valid"),
+    lambda p: p.update(fuel_plan_status="partial"),
+    lambda p: p.update(fuel_plan_status="unavailable"),
+    lambda p: p.update(fuel_plan_status="not_required"),
+    lambda p: p.update(itinerary_status="unavailable"),
+    lambda p: p["itinerary"].update(stops=[]),
+    lambda p: p["combined_route"].update(recovery_attempts=3, removed_stops=[
+        dict(stop_id=str(i), name=None) for i in range(3)]),
+    lambda p: p["combined_route"].update(removed_stops=[]),
+    lambda p: p["combined_route"].update(recovery_attempts=2, removed_stops=[
+        dict(stop_id="node/2", name=None)] * 2),
+    lambda p: p["combined_route"]["removed_stops"][0].update(stop_id="node/1"),
+    lambda p: p["combined_route"]["removed_stops"][0].update(stop_id="node/123"),
+    lambda p: p["combined_route"]["fuel_assumptions"].update(initial_fuel_l=41),
+    lambda p: p["combined_route"]["fuel_assumptions"].update(reserve_l=0),
+    lambda p: p["combined_route"]["fuel_assumptions"].update(optional_refills_included=True),
+])
+def test_reject_contradictory_combined_response(mutation):
+    data = combined_response()
+    TripPlanResponse.model_validate(data)
+    mutation(data)
+    with pytest.raises(ValidationError):
+        TripPlanResponse.model_validate(data)

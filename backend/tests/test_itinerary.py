@@ -219,6 +219,17 @@ def test_shortlist_is_bounded_diverse_and_route_distributed():
     )
 
 
+ENDPOINTS = {"origin": (72.8, 19), "destination": (73.8, 15)}
+
+
+def table_waypoints(candidates):
+    visits = tuple(RouteTableWaypoint((c.place.longitude, c.place.latitude), 0) for c in candidates)
+    return {
+        "sources": (RouteTableWaypoint(ENDPOINTS["origin"], 0), *visits),
+        "destinations": (*visits, RouteTableWaypoint(ENDPOINTS["destination"], 0)),
+    }
+
+
 def test_table_matrix_mapping_uses_origin_candidate_and_candidate_destination_cells():
     candidates = [
         ItineraryCandidate(place(1, 0.2), 100),
@@ -227,11 +238,10 @@ def test_table_matrix_mapping_uses_origin_candidate_and_candidate_destination_ce
     table = RouteTableResult(
         distances_km=((120, 130, 0), (140, 150, 160), (170, 180, 110)),
         durations_seconds=((7200, 7800, 0), (8400, 9000, 9600), (10200, 10800, 7200)),
-        sources=tuple(RouteTableWaypoint((72.8, 19), 0) for _ in range(3)),
-        destinations=tuple(RouteTableWaypoint((73.8, 15), 0) for _ in range(3)),
+        **table_waypoints(candidates),
     )
 
-    measured, warnings = attach_table_detours(candidates, table, 250, 14_400)
+    measured, warnings = attach_table_detours(candidates, table, 250, 14_400, **ENDPOINTS)
 
     assert warnings == []
     assert (measured[0].detour_distance_km, measured[0].detour_duration_seconds) == (30, 2400)
@@ -243,11 +253,10 @@ def test_null_table_cells_leave_candidate_unvalidated():
     table = RouteTableResult(
         distances_km=((None, 0), (100, 0)),
         durations_seconds=((None, 0), (6000, 0)),
-        sources=(RouteTableWaypoint((72.8, 19), 0), RouteTableWaypoint((73, 18), 0)),
-        destinations=(RouteTableWaypoint((73, 18), 0), RouteTableWaypoint((73.8, 15), 0)),
+        **table_waypoints([candidate]),
     )
 
-    measured, warnings = attach_table_detours([candidate], table, 250, 14_400)
+    measured, warnings = attach_table_detours([candidate], table, 250, 14_400, **ENDPOINTS)
 
     assert measured == []
     assert len(warnings) == 1
@@ -265,3 +274,47 @@ def test_measured_selection_filters_missing_and_over_limit_detours():
 
     assert [candidate.place.stop_id for candidate in selected] == ["node/1"]
     assert over_limit == 1
+
+
+@pytest.mark.parametrize("side", ["sources", "destinations"])
+@pytest.mark.parametrize("problem", ["missing", "distant", "wrong_distance", "different_roads", "swapped"])
+def test_untrusted_table_visit_is_excluded_without_shifting_matrix_indices(side, problem):
+    candidates = [ItineraryCandidate(place(i, i / 4), i * 100) for i in (1, 2)]
+    waypoints = table_waypoints(candidates)
+    entries = list(waypoints[side])
+    i = 1 if side == "sources" else 0
+    lon, lat = entries[i].location
+    entries[i] = {
+        "missing": RouteTableWaypoint((lon, lat), None),
+        "distant": RouteTableWaypoint((lon + .002, lat), 211),
+        "wrong_distance": RouteTableWaypoint((lon, lat), 53),
+        "different_roads": RouteTableWaypoint((lon + .0005, lat), 53),
+        "swapped": entries[i + 1],
+    }[problem]
+    waypoints[side] = tuple(entries)
+    table = RouteTableResult(((120, 130, 0), (140, 150, 160), (170, 180, 110)),
+                             ((7200, 7800, 0), (8400, 9000, 9600), (10200, 10800, 7200)),
+                             **waypoints)
+    measured, warnings = attach_table_detours(candidates, table, 250, 14_400, **ENDPOINTS)
+    assert [c.place.stop_id for c in measured] == ["node/2"]
+    assert measured[0].detour_distance_km == -10
+    assert len(warnings) == 1 and "road access" in warnings[0]
+
+
+def test_table_road_access_boundary_and_untrusted_endpoints():
+    from pyproj import Geod
+
+    candidate = ItineraryCandidate(place(1, .5), 250)
+    point = (candidate.place.longitude, candidate.place.latitude)
+    geod = Geod(ellps="WGS84")
+    nearby = RouteTableWaypoint(geod.fwd(*point, 90, 149.9)[:2], 150)
+    start = RouteTableWaypoint(ENDPOINTS["origin"], 0)
+    end = RouteTableWaypoint(ENDPOINTS["destination"], 0)
+    table = RouteTableResult(((120, 250), (0, 130)), ((7200, 14400), (0, 7200)),
+                             (start, nearby), (nearby, end))
+    assert attach_table_detours([candidate], table, 250, 14_400, **ENDPOINTS) == ([replace(
+        candidate, detour_distance_km=0, detour_duration_seconds=0)], [])
+    for invalid in (replace(table, sources=()), replace(table, destinations=(nearby,)),
+                    replace(table, sources=(end, nearby)), replace(table, destinations=(nearby, start))):
+        measured, warnings = attach_table_detours([candidate], invalid, 250, 14_400, **ENDPOINTS)
+        assert not measured and warnings
