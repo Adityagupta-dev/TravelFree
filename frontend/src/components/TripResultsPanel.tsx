@@ -232,7 +232,7 @@ function CombinedRoute({ trip, drive }: OverviewProps) {
         {fuel.optional_refills_included ? 'Optional refills included.' : 'Optional refills excluded.'}
         {' '}Check fuel availability before travelling.
       </p>
-      <p className="mt-1">Driving time excludes time spent at stops. Fuel tab estimates exclude sightseeing detours.</p>
+      <p className="mt-1">Driving time excludes time spent at stops. Optional refills are outside the combined route.</p>
     </details>
   )
 }

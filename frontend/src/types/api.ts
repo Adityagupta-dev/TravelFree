@@ -60,6 +60,7 @@ export interface FuelStopResult {
   detour_distance_km: number
   detour_duration_seconds: number
   fuel_on_arrival_l: number
+  arrival_basis: 'fuel_only' | 'combined_route'
   refill_assumption: string
   reason: string
 }

@@ -34,7 +34,21 @@ def journey():
 def test_exact_reserve_before_full_refill_and_at_destination(journey):
     request, itinerary, fuel, legs = journey
     assert ordered_stops(itinerary, fuel) == ("origin", "node/1", "node/2", "node/3", "destination")
-    assert assess_combined_route(request, itinerary, fuel, "repaired", legs).status == "verified"
+    result = assess_combined_route(request, itinerary, fuel, "repaired", legs)
+    assert result.status == "verified"
+    assert result.station_arrivals_l == {"node/2": 6}
+    assert fuel.recommendations[0].fuel_on_arrival_l == 8
+
+
+def test_exact_empty_arrival_does_not_publish_negative_roundoff(journey):
+    request, itinerary, fuel, legs = journey
+    request.preferences.reserve_fraction = 0
+    request.vehicle.current_fuel_l = 0.7
+    request.vehicle.mileage_kmpl = 3
+    # Binary subtraction 0.7 - 2.1 / 3 would give a tiny negative result.
+    measured = dict(zip(legs, [1, 1.1, 20, 30], strict=True))
+    result = assess_combined_route(request, itinerary, fuel, "valid", measured)
+    assert result.status == "verified" and result.station_arrivals_l == {"node/2": 0}
 
 
 @pytest.mark.parametrize("leg", [("node/1", "node/2"), ("node/3", "destination")])
@@ -91,6 +105,7 @@ async def test_ordered_request_skips_optional_stop_but_includes_sightseeing(jour
     )
     assert calls == [[(72, 18), (72.5, 17), (73.5, 17), (74, 16)]]
     assert result.status == "verified"
+    assert not result.station_arrivals_l
 
 
 @pytest.mark.asyncio
@@ -174,6 +189,12 @@ def test_multiple_required_refills_and_equal_progress_preserve_reserve(journey):
     legs = dict(zip(zip(order, order[1:]), [8, 202, 100, 410, 510]))
     result = assess_combined_route(request, itinerary, fuel, "valid", legs)
     assert result.status == "verified" and result.details.verified_distance_km == 1230
+    assert result.station_arrivals_l == {"node/2": 6, "node/4": 6}
+    shorter = {**legs, ("node/3", "node/4"): 380}
+    assert assess_combined_route(request, itinerary, fuel, "valid", shorter).station_arrivals_l == {
+        "node/2": 6, "node/4": 8,
+    }
     for leg in [("node/1", "node/2"), ("node/3", "node/4"), ("node/4", "destination")]:
         result = assess_combined_route(request, itinerary, fuel, "valid", {**legs, leg: legs[leg] + .001})
         assert result.status == "incomplete" and result.failed_leg == leg
+        assert not result.station_arrivals_l

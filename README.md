@@ -121,7 +121,7 @@ flowchart TD
   preserve reserve through arrival and improve the remaining margin at the destination.
 - **Detours.** Each stop shows its individual detour relative to the base route. When the combined
   drive is verified, the map follows the selected visits and required refills in order. Otherwise
-  it shows the base route. Fuel tab estimates exclude sightseeing detours.
+  it shows the base route. Station arrival figures identify which route they use.
 - **Road access.** Before selecting visits, the planner checks the OSRM Table endpoints and both
   road positions for each candidate using the same distance checks as the ordered route below.
   The incoming and outgoing positions must agree. If a visit fails, the planner can select another
@@ -336,6 +336,12 @@ Expand the fuel check in the results panel to see starting fuel, tank capacity, 
 and refill assumptions. The combined distance sums the final ordered driving legs. The map line
 and driving time come from that same OSRM response, including after recovery. Driving time excludes
 time spent at stops. The original `route` still contains the base distance, duration and geometry.
+
+Each recommended station reports `fuel_on_arrival_l` before refilling. For required stops on a
+verified drive, `arrival_basis` is `combined_route` and uses the final ordered legs, including
+any visits retained after recovery. Each required refill starts the next segment with a full tank.
+Optional stops and unverified drives use `fuel_only`, excluding sightseeing detours.
+Route progress and the overall fuel analysis remain based on the original plan.
 
 ### Request an explanation
 

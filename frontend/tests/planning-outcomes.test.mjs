@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import { after, test } from 'node:test'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
@@ -31,6 +32,63 @@ const server = await createServer({
 after(() => server.close())
 const { default: Results } = await server.ssrLoadModule('/src/components/TripResultsPanel.tsx')
 const { default: Fuel } = await server.ssrLoadModule('/src/components/FuelPanel.tsx')
+const { focusMarker } = await server.ssrLoadModule('/src/components/focusMarker.ts')
+
+function focusFixture() {
+  const events = []
+  const map = Object.assign(new EventEmitter(), {
+    stop() {}, hasLayer: () => true, getZoom: () => 7,
+    flyTo: (point, zoom) => events.push(['fly', point, zoom]),
+  })
+  const marker = {
+    getLatLng: () => [18, 73], isPopupOpen: () => false,
+    openPopup: () => events.push('open'),
+    getPopup: () => ({ update: () => events.push('update') }),
+  }
+  return { map, marker, events }
+}
+
+test('popup opens once after the flight, before any auto-pan moveend', () => {
+  const { map, marker, events } = focusFixture()
+  focusMarker(map, marker)
+  assert.deepEqual(events, [['fly', [18, 73], 15]])
+  map.emit('moveend')
+  map.emit('moveend')
+  assert.deepEqual(events.slice(1), ['open'])
+})
+
+test('cluster reveal precedes flight and stale selections cannot reclaim focus', () => {
+  const { map, marker, events } = focusFixture()
+  let reveal
+  const cluster = { zoomToShowLayer: (target, done) => {
+    assert.equal(target, marker)
+    reveal = done
+  } }
+  const cancel = focusMarker(map, marker, cluster)
+  cancel()
+  reveal()
+  assert.deepEqual(events, [])
+  const deselect = focusMarker(map, marker, cluster)
+  map.emit('moveend')
+  assert.deepEqual(events, [])
+  reveal()
+  deselect()
+  assert.equal(map.listenerCount('moveend'), 0)
+  map.emit('moveend')
+  assert.deepEqual(events, [['fly', [18, 73], 15]])
+})
+
+test('direct click adjusts an open popup and respects closing or filtering during flight', () => {
+  for (const action of ['adjust', 'close', 'filter']) {
+    const { map, marker, events } = focusFixture()
+    marker.isPopupOpen = () => true
+    focusMarker(map, marker)
+    if (action === 'close') marker.isPopupOpen = () => false
+    if (action === 'filter') map.hasLayer = () => false
+    map.emit('moveend')
+    assert.deepEqual(events.slice(1), action === 'adjust' ? ['update'] : [])
+  }
+})
 const analysis = { recommended_stops: [], additional_fuel_required_l: 5, warnings: [] }
 const fuelLabels = {
   complete: 'Fuel-only route verified', partial: 'Partial fuel plan', unavailable: 'Fuel plan unavailable',
@@ -167,11 +225,11 @@ test('a subsequent unassessed trip uses only its base drive and retains its visi
   assert.doesNotMatch(fallback, /418 min|Reserve verified|With stops ·/)
 })
 
-test('map popup and Fuel tab qualify fuel-only station arrival estimates', async () => {
+async function renderStation(arrival_basis, fuel_on_arrival_l, stop_kind = 'required') {
   const { default: TripMap } = await server.ssrLoadModule('/src/components/TripMap.tsx')
   const stop = {
     station: { stop_id: 'node/7', name: 'Pump', latitude: 18, longitude: 73 },
-    stop_kind: 'required', fuel_on_arrival_l: 19.4, detour_distance_km: 1, route_progress_km: 10,
+    stop_kind, arrival_basis, fuel_on_arrival_l, detour_distance_km: 1, route_progress_km: 10,
   }
   const map = renderToStaticMarkup(createElement(TripMap, {
     geometry: { type: 'LineString', coordinates: [[72, 19], [74, 17]] },
@@ -180,9 +238,26 @@ test('map popup and Fuel tab qualify fuel-only station arrival estimates', async
   const tab = renderToStaticMarkup(createElement(Fuel, {
     analysis: { ...analysis, recommended_stops: [stop] }, status: 'complete',
   }))
-  for (const html of [map, tab]) {
+  return [map, tab]
+}
+
+test('map popup and Fuel tab qualify fuel-only station arrival estimates', async () => {
+  for (const html of await renderStation('fuel_only', 19.4)) {
     assert.match(html, /Estimated arrival fuel/)
     assert.match(html, /19\.4 L/)
     assert.match(html, /excludes? sightseeing detours/i)
+    assert.doesNotMatch(html, /With planned stops/)
+  }
+})
+
+test('map popup and Fuel tab show the verified pre-refill amount', async () => {
+  for (const html of await renderStation('combined_route', 7.75)) {
+    assert.match(html, /7\.8 L/)
+    assert.match(html, /With planned stops/)
+    assert.doesNotMatch(html, /excludes? sightseeing detours/i)
+  }
+  for (const html of await renderStation('fuel_only', 8, 'optional')) {
+    assert.match(html, /8\.0 L/)
+    assert.match(html, /Excludes sightseeing detours/)
   }
 })

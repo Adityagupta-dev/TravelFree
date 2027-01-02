@@ -5,7 +5,7 @@ only determines order. It cannot measure driving distance between stops.
 """
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
 from itertools import pairwise
 from math import fsum, isclose
@@ -28,6 +28,7 @@ class CombinedAssessment:
     ] | None = None
     failed_leg: Leg | None = None
     details: CombinedRouteDetails | None = None
+    station_arrivals_l: Mapping[str, float] = field(default_factory=dict)
 
 
 def ordered_stops(
@@ -101,6 +102,7 @@ def assess_combined_route(
     starting_l = vehicle.current_fuel_l
     segment_km = []
     measured_km = []
+    arrivals = {}
     for leg in pairwise(route):
         distance = distances_km.get(leg)
         if not finite(distance) or distance < 0:
@@ -112,16 +114,21 @@ def assess_combined_route(
             distance_to_station_km=fsum(segment_km),
         )
         reachable = arrival.reachable
+        remaining_l = arrival.fuel_on_arrival_l
         # Close calls use the exact decimal inputs, never an extra fuel allowance.
         if isclose(arrival.fuel_on_arrival_l, arrival.reserve_fuel_l,
                    rel_tol=0, abs_tol=vehicle.tank_capacity_l * 1e-14):
             reserve = Fraction(str(vehicle.tank_capacity_l)) * Fraction(str(request.preferences.reserve_fraction))
-            range_km = (Fraction(str(starting_l)) - reserve) * Fraction(str(vehicle.mileage_kmpl))
-            reachable = sum(Fraction(str(km)) for km in segment_km) <= range_km
+            distance_km = sum(Fraction(str(km)) for km in segment_km)
+            exact_l = Fraction(str(starting_l)) - distance_km / Fraction(str(vehicle.mileage_kmpl))
+            reachable = exact_l >= reserve
+            remaining_l = float(exact_l)
         if not reachable:
             break
         measured_km.append(distance)
         if leg[1] in stations:
+            # Capture before refilling. Publish only if every remaining leg succeeds.
+            arrivals[leg[1]] = remaining_l
             starting_l = vehicle.tank_capacity_l
             segment_km.clear()
 
@@ -136,4 +143,4 @@ def assess_combined_route(
     )
     if not reachable:
         return CombinedAssessment("incomplete", "reserve_violation", leg, details)
-    return CombinedAssessment("verified", details=details)
+    return CombinedAssessment("verified", details=details, station_arrivals_l=arrivals)

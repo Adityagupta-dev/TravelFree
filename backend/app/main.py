@@ -174,6 +174,7 @@ async def _plan_trip(request: TripPlanRequest):
 
 def _build_trip_response(result) -> TripPlanResponse:
     fuel = result.fuel_calculation
+    arrivals = result.combined.station_arrivals_l if result.combined.status == "verified" else {}
     with measure_stage("response_stop_models"):
         recommendations = [
             FuelStopResult(
@@ -188,7 +189,8 @@ def _build_trip_response(result) -> TripPlanResponse:
                 route_progress_km=stop.route_progress_km,
                 detour_distance_km=stop.detour_distance_km,
                 detour_duration_seconds=stop.detour_duration_seconds,
-                fuel_on_arrival_l=stop.fuel_on_arrival_l,
+                fuel_on_arrival_l=arrivals.get(stop.station.stop_id, stop.fuel_on_arrival_l),
+                arrival_basis="combined_route" if stop.station.stop_id in arrivals else "fuel_only",
                 refill_assumption=stop.refill_assumption,
                 reason=stop.reason,
             )

@@ -320,6 +320,7 @@ def test_request_must_use_real_finite_numbers(field, value):
 
 def combined_response():
     data = valid_trip_response()
+    data["fuel_analysis"]["recommended_stops"][0]["arrival_basis"] = "combined_route"
     data.update(
         validation_status="repaired", fuel_plan_status="complete", itinerary_status="selected",
         itinerary={"stops": [dict(stop_id="node/1", category="cafe", sequence=1,
@@ -337,6 +338,7 @@ def combined_response():
 
 
 @pytest.mark.parametrize("mutation", [
+    lambda p: p["fuel_analysis"]["recommended_stops"][0].update(arrival_basis="fuel_only"),
     lambda p: p.update(validation_status="invalid"),
     lambda p: p.update(validation_status="valid"),
     lambda p: p.update(fuel_plan_status="partial"),

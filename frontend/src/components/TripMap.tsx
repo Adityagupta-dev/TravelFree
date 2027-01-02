@@ -11,6 +11,7 @@ import { destinationIcon, fuelStopIcon, placeIcon, startIcon } from './mapMarker
 import { placeCategoryLabels } from './placeCategories'
 import { isValidLatLon } from './tripMapData'
 import type { MapPlace } from './tripMapData'
+import { focusMarker } from './focusMarker'
 
 interface TripMapProps {
   geometry?: GeoJSONLineString
@@ -78,15 +79,7 @@ function FocusSelectedMarker({
     const marker = markerRefs.current.get(selectedPlaceId)
     if (!marker) return
 
-    const focusAndOpen = () => {
-      map.flyTo(marker.getLatLng(), Math.max(map.getZoom(), 15), { duration: 0.35 })
-      marker.openPopup()
-    }
-    if (clusteredIds.current.has(selectedPlaceId) && clusterRef.current) {
-      clusterRef.current.zoomToShowLayer(marker, focusAndOpen)
-    } else {
-      focusAndOpen()
-    }
+    return focusMarker(map, marker, clusteredIds.current.has(selectedPlaceId) ? clusterRef.current : null)
   }, [clusterRef, clusteredIds, map, markerRefs, selectedPlaceId, visibleCategories])
 
   return null
@@ -191,7 +184,7 @@ export default function TripMap({
                 alt={label}
                 eventHandlers={{ click: () => onSelectedPlaceChange(station.stop_id) }}
               >
-                <Popup>
+                <Popup autoPanPadding={[12, 12]}>
                   <strong>{station.name ?? 'Fuel stop'}</strong>
                   <br />
                   {kind}
@@ -200,7 +193,7 @@ export default function TripMap({
                     ? `${stop.detour_distance_km.toFixed(1)} km` : 'Unavailable'}
                   {Number.isFinite(stop.fuel_on_arrival_l)
                     && <><br />Estimated arrival fuel: {stop.fuel_on_arrival_l.toFixed(1)} L
-                      <br />Excludes sightseeing detours.</>}
+                      <br />{stop.arrival_basis === 'combined_route' ? 'With planned stops' : 'Excludes sightseeing detours'}</>}
                   {stop.refill_assumption && <><br />Refill: {stop.refill_assumption}</>}
                   {stop.reason && <><br />{stop.reason}</>}
                 </Popup>

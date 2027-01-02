@@ -25,9 +25,6 @@ export default function FuelPanel({ status, analysis, selectedPlaceId, onSelect 
         </strong>{' '}
         of additional fuel to finish with the required reserve.
       </p>}
-      {analysis.recommended_stops.length > 0 && (
-        <p className="mt-1 text-sm">Station arrival estimates exclude sightseeing detours.</p>
-      )}
       {analysis.recommended_stops.length === 0 ? (
         <p className="mt-3">No fuel stop recommendations are available for this trip.</p>
       ) : (
@@ -52,12 +49,13 @@ export default function FuelPanel({ status, analysis, selectedPlaceId, onSelect 
                     </span>
                     <span className="mt-3 grid grid-cols-2 gap-3 border-t border-[#e0e5dc] pt-2 text-xs">
                       <span>
-                        Route progress
+                        Base route progress
                         <span className="block text-sm font-semibold text-[#193b36] tabular-nums">{stop.route_progress_km.toFixed(1)} km</span>
                       </span>
                       <span>
                         Estimated arrival fuel
                         <span className="block text-sm font-semibold text-[#193b36] tabular-nums">{stop.fuel_on_arrival_l.toFixed(1)} L</span>
+                        {stop.arrival_basis === 'combined_route' ? 'With planned stops' : 'Excludes sightseeing detours'}
                       </span>
                       <span>
                         Detour

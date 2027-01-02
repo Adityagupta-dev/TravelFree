@@ -158,6 +158,7 @@ async def test_complete_response_maps_required_optional_stops_and_signed_detour(
     assert stops[0]["detour_distance_km"] == -0.61
     assert stops[0]["detour_duration_seconds"] == -12
     assert stops[0]["fuel_on_arrival_l"] == 8.5
+    assert [s["arrival_basis"] for s in stops] == ["fuel_only", "fuel_only"]
     assert stops[0]["refill_assumption"] == "MVP assumption: refill to tank capacity."
     assert stops[0]["reason"] == "required stop test reason."
     assert [place["stop_id"] for place in payload["places"]] == ["node/1", "node/2"]
@@ -1068,7 +1069,7 @@ async def test_combined_api_and_snapshot_preserve_base_plan(client, monkeypatch,
         assert points[1:-1] == [(pump.longitude, pump.latitude), (cafe.longitude, cafe.latitude)]
         if last_leg is None:
             raise RoutingUnavailableError("private provider details")
-        return measured_route(points, (40, 510, last_leg), 34500)
+        return measured_route(points, (50, 510, last_leg), 34500)
 
     monkeypatch.setattr(trip_planning, "get_ordered_route", ordered)
     response = await client.post("/api/trip/plan", json=request_body(),
@@ -1079,11 +1080,14 @@ async def test_combined_api_and_snapshot_preserve_base_plan(client, monkeypatch,
     assert data["combined_route_status"] == expected
     assert data["route"]["geometry"] == GEOMETRY
     assert data["route"]["duration_minutes"] == 500
+    station = data["fuel_analysis"]["recommended_stops"][0]
+    assert station["arrival_basis"] == ("combined_route" if expected == "verified" else "fuel_only")
+    assert station["fuel_on_arrival_l"] == (7.5 if expected == "verified" else 8)
     details = data["combined_route"]
     if expected == "not_assessed":
         assert details is None
     else:
-        assert details["verified_distance_km"] == (890 if expected == "verified" else None)
+        assert details["verified_distance_km"] == (900 if expected == "verified" else None)
         assert details["verified_duration_minutes"] == (575 if expected == "verified" else None)
         if expected == "verified":
             assert details["verified_geometry"]["coordinates"][1:-1] == [
@@ -1098,7 +1102,7 @@ async def test_combined_api_and_snapshot_preserve_base_plan(client, monkeypatch,
             "refill_policy": "full_at_required_stops",
         }
         if expected == "incomplete":
-            details["verified_distance_km"] = 891
+            details["verified_distance_km"] = 901
             with pytest.raises(ValueError, match="Only verified routes"):
                 main.TripPlanResponse.model_validate(data)
     assert data["route"]["distance_km"] == 541 and data["fuel_plan_status"] == "complete"
@@ -1128,9 +1132,9 @@ async def test_combined_recovery_publishes_only_verified_visits_to_snapshot(clie
     async def ordered(points):
         assert points[1] == (pump.longitude, pump.latitude)
         if len(points) == 5:
-            return measured_route(points, (40, 500, 10, 341), 39000)
+            return measured_route(points, (50, 500, 10, 341), 39000)
         assert points[2:-1] == [(b.longitude, b.latitude)]
-        return measured_route(points, (40, 500, 349), 36000)
+        return measured_route(points, (45, 500, 349), 36000)
 
     monkeypatch.setattr(trip_planning, "get_route_table", table)
     monkeypatch.setattr(trip_planning, "get_ordered_route", ordered)
@@ -1140,7 +1144,10 @@ async def test_combined_recovery_publishes_only_verified_visits_to_snapshot(clie
     _, snapshot = main._resolve_snapshot(data["explanation_context_id"])
     assert data["combined_route_status"] == snapshot.combined_route_status == "verified"
     assert data["route"]["distance_km"] == 541
-    assert data["combined_route"]["verified_distance_km"] == 889
+    assert data["combined_route"]["verified_distance_km"] == 894
+    station = data["fuel_analysis"]["recommended_stops"][0]
+    assert station["fuel_on_arrival_l"] == snapshot.fuel_stops[0].fuel_on_arrival_l == 7.75
+    assert station["arrival_basis"] == snapshot.fuel_stops[0].arrival_basis == "combined_route"
     assert data["combined_route"]["verified_duration_minutes"] == 600
     assert data["combined_route"]["verified_geometry"]["coordinates"][1:-1] == [
         [pump.longitude, pump.latitude], [b.longitude, b.latitude],

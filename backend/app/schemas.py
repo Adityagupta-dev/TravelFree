@@ -92,6 +92,7 @@ class FuelStopResult(BaseModel):
     detour_distance_km: FiniteNumber
     detour_duration_seconds: FiniteNumber
     fuel_on_arrival_l: NonNegativeNumber
+    arrival_basis: Literal["fuel_only", "combined_route"] = "fuel_only"
     refill_assumption: str
     reason: str
 
@@ -260,6 +261,10 @@ class TripPlanResponse(PlanningOutcomes):
     @model_validator(mode="after")
     def check_combined_route(self):
         details = self.combined_route
+        for stop in self.fuel_analysis.recommended_stops:
+            combined = self.combined_route_status == "verified" and stop.stop_kind == "required"
+            if (stop.arrival_basis == "combined_route") != combined:
+                raise ValueError("Arrival basis must match the verified required refills")
         if (details is None) != (self.combined_route_status == "not_assessed"):
             raise ValueError("Only assessed routes have combined route details")
         if details is not None:
