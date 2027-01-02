@@ -386,6 +386,12 @@ and AI disabled, the expected HTTP 503 response has this body.
 
 ## Verification
 
+[TravelFree CI](.github/workflows/ci.yml) runs two independent Ubuntu jobs on every push and pull
+request. Python 3.12 runs the backend suite. Node 22 installs from the npm lockfile, runs the
+frontend tests and ESLint, then checks TypeScript and builds the production bundle. CI needs
+no provider credentials. The live OpenRouter test and checks requiring local OSM assets are
+skipped on hosted runners. The workflow does not deploy the application.
+
 Run each block from the repository root after installing dependencies.
 
 **Backend**
