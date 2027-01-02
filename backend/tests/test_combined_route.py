@@ -5,7 +5,8 @@ import pytest
 from app.combined_route import assess_combined_route, ordered_stops, recovery_candidate
 from app.fuel import FuelStationCandidate, plan_fuel_stops
 from app.places import OSMPlace
-from app.schemas import ItineraryResult, TripPlanRequest
+from app.routing import OrderedRoute
+from app.schemas import CombinedRouteGeometry, ItineraryResult, TripPlanRequest
 
 
 @pytest.fixture
@@ -82,9 +83,9 @@ async def test_ordered_request_skips_optional_stop_but_includes_sightseeing(jour
 
     async def measure(points):
         calls.append(points)
-        return (40, 60, 40)
+        return OrderedRoute((40, 60, 40), 8400, CombinedRouteGeometry(type="LineString", coordinates=points))
 
-    monkeypatch.setattr(trip_planning, "get_ordered_route_distances", measure)
+    monkeypatch.setattr(trip_planning, "get_ordered_route", measure)
     result = await trip_planning._measure_combined_route(
         request, itinerary, optional, "repaired", (72, 18), (74, 16), {"combined_route": 0},
     )
@@ -97,7 +98,7 @@ async def test_ordered_request_skips_optional_stop_but_includes_sightseeing(jour
 async def test_skip_partial_or_invalid_before_network(journey, monkeypatch, validation, status):
     from app import trip_planning
     request, itinerary, fuel, _ = journey
-    monkeypatch.setattr(trip_planning, "get_ordered_route_distances",
+    monkeypatch.setattr(trip_planning, "get_ordered_route",
                         lambda *_: pytest.fail("No network request permitted"))
     result = await trip_planning._measure_combined_route(
         request, itinerary, replace(fuel, status=status), validation, (72, 18), (74, 16), {},

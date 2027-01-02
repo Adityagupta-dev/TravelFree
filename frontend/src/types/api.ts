@@ -142,6 +142,8 @@ export type TripExplanationResponse =
 
 export interface CombinedRouteDetails {
   verified_distance_km: number | null
+  verified_duration_minutes: number | null
+  verified_geometry: GeoJSONLineString | null
   recovery_attempts: number
   removed_stops: { stop_id: string; name: string | null }[]
   fuel_assumptions: {

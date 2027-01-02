@@ -9,6 +9,7 @@ import httpx
 from pyproj import Geod
 
 from app.geo import validate_coordinate as _validate_coordinate, validate_route_geometry
+from app.schemas import CombinedRouteGeometry
 
 
 logger = logging.getLogger(__name__)
@@ -379,10 +380,58 @@ def trusted_road_snap(
     )
 
 
-async def get_ordered_route_distances(
+@dataclass(frozen=True)
+class OrderedRoute:
+    distances_km: tuple[float, ...]
+    duration_seconds: float
+    geometry: CombinedRouteGeometry
+
+
+def _check_ordered_geometry(
+    geometry: CombinedRouteGeometry, snaps: list[tuple[float, float]], distances_km: tuple[float, ...],
+) -> None:
+    """Check full overview lengths without substituting them for OSRM driving distances."""
+    line = geometry.coordinates
+
+    def near(a, b):
+        # Avoid a geodesic calculation for every vertex on long routes.
+        return abs(a[1] - b[1]) < 0.0001 and _GEOD.inv(*a, *b)[2] <= 2.0
+
+    if not near(line[0], snaps[0]) or not near(line[-1], snaps[-1]):
+        raise ValueError("Combined geometry endpoints disagree with waypoints")
+    # Allow for rounded vertices and OSRM's spherical vs WGS84 distances.
+    def tolerance(metres: float) -> float:
+        return max(2.0, 0.01 * metres)
+
+    index = 0
+    total_m = 0.0
+    for i, distance in enumerate(distances_km):
+        expected = distance * 1000
+        limit = tolerance(expected)
+        if _GEOD.inv(*snaps[i], *snaps[i + 1])[2] > expected + limit:
+            raise ValueError("Driving leg shorter than waypoint separation")
+        # A route can pass the same location repeatedly. Match each visit at
+        # its measured distance, consuming the entire line on the final leg.
+        length = 0.0
+        final = i == len(distances_km) - 1
+        while True:
+            if (abs(length - expected) <= limit and (not final or index == len(line) - 1)
+                    and near(line[index], snaps[i + 1])):
+                break
+            if index == len(line) - 1 or length > expected + limit:
+                raise ValueError("Combined geometry disagrees with ordered leg")
+            length += _GEOD.inv(*line[index], *line[index + 1])[2]
+            index += 1
+        total_m += length
+    expected_total = math.fsum(distances_km) * 1000
+    if abs(total_m - expected_total) > tolerance(expected_total):
+        raise ValueError("Inconsistent combined geometry length")
+
+
+async def get_ordered_route(
     coordinates: list[tuple[float, float]],
-) -> tuple[float, ...]:
-    """Measure one driving route in input order. Return kilometres per adjacent pair."""
+) -> OrderedRoute:
+    """Keep geometry, driving time and fuel replay legs from one ordered OSRM route."""
     if len(coordinates) < 2:
         raise ValueError("An ordered route requires at least two coordinates")
     points = [_validate_coordinate("route position", point) for point in coordinates]
@@ -391,7 +440,7 @@ async def get_ordered_route_distances(
         async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS) as client:
             response = await client.get(
                 f"{OSRM_URL}/{path}",
-                params={"overview": "false", "alternatives": "false", "steps": "false"},
+                params={"overview": "full", "geometries": "geojson", "alternatives": "false", "steps": "false"},
             )
             response.raise_for_status()
     except (httpx.HTTPError, OSError) as exc:
@@ -406,19 +455,30 @@ async def get_ordered_route_distances(
             raise ValueError("Expected one ordered route")
         if not isinstance(waypoints, list) or len(waypoints) != len(points):
             raise ValueError("Incomplete waypoint list")
+        snaps = []
         for index, waypoint in enumerate(waypoints):
             snapped, reported_m = _parse_waypoint(waypoint, str(index))
             if not trusted_road_snap(points[index], snapped, reported_m):
                 raise ValueError("Untrusted ordered waypoint snap")
+            snaps.append(snapped)
         legs = routes[0]["legs"]
         if not isinstance(legs, list) or len(legs) != len(points) - 1:
             raise ValueError("Incomplete leg list")
-        distances = tuple(_parse_leg(leg, str(i))[0] for i, leg in enumerate(legs))
-        total, _ = _parse_leg(routes[0], "total")
+        distances, durations = zip(*(_parse_leg(leg, str(i)) for i, leg in enumerate(legs)))
+        total, duration = _parse_leg(routes[0], "total")
+        # Allow zero-time transitions at the same snapped road location.
+        if (duration == 0 and total > 0.002) or any(
+            seconds == 0 and km > 0.002 for km, seconds in zip(distances, durations)
+        ):
+            raise ValueError("Nontrivial driving distance without driving time")
         # OSRM rounds individual legs and route totals separately to decimetres.
         if not math.isclose(math.fsum(distances), total, rel_tol=0, abs_tol=0.0001 * len(points)):
             raise ValueError("Inconsistent route distance")
-        return distances
+        if not math.isclose(math.fsum(durations), duration, rel_tol=0, abs_tol=0.1 * len(points)):
+            raise ValueError("Inconsistent route duration")
+        geometry = CombinedRouteGeometry.model_validate(routes[0]["geometry"])
+        _check_ordered_geometry(geometry, snaps, distances)
+        return OrderedRoute(distances, duration, geometry)
     except (ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
         raise RoutingMalformedResponseError("OSRM returned an invalid combined route.") from exc
 

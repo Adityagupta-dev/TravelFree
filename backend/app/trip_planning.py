@@ -44,7 +44,7 @@ from app.routing import (
     calculate_detour_distance,
     calculate_detour_duration,
     TIMEOUT_SECONDS,
-    get_ordered_route_distances,
+    get_ordered_route,
     get_route,
     get_route_table,
     resolve_location,
@@ -305,15 +305,22 @@ async def _measure_combined_route(
                       attempt=request_counts["combined_route"]) as metrics:
         try:
             async with asyncio.timeout(TIMEOUT_SECONDS):
-                distances = await get_ordered_route_distances(coordinates)
+                measured = await get_ordered_route(coordinates)
         except (RoutingError, TimeoutError) as exc:
             metrics.update(error_type=type(exc).__name__, status="not_assessed")
             return CombinedAssessment("not_assessed", "missing_measurement")
+        distances = measured.distances_km
         if len(distances) != len(order) - 1:
             metrics["status"] = "not_assessed"
             return CombinedAssessment("not_assessed", "missing_measurement")
         legs = dict(zip(pairwise(order), distances, strict=True))
         assessment = assess_combined_route(request, itinerary, fuel, validation, legs)
+        if assessment.status == "verified":
+            assert assessment.details is not None
+            assessment = replace(assessment, details=assessment.details.model_copy(update={
+                "verified_geometry": measured.geometry,
+                "verified_duration_minutes": measured.duration_seconds / 60,
+            }))
         metrics["status"] = assessment.status
         return assessment
 

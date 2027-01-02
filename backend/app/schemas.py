@@ -229,8 +229,18 @@ class CombinedFuelAssumptions(BaseModel):
         return self
 
 
+class CombinedRouteGeometry(BaseModel):
+    type: Literal["LineString"]
+    coordinates: list[tuple[
+        Annotated[FiniteNumber, Field(ge=-180, le=180)],
+        Annotated[FiniteNumber, Field(ge=-90, le=90)],
+    ]] = Field(min_length=2)
+
+
 class CombinedRouteDetails(BaseModel):
     verified_distance_km: NonNegativeNumber | None
+    verified_duration_minutes: NonNegativeNumber | None = None
+    verified_geometry: CombinedRouteGeometry | None = None
     fuel_assumptions: CombinedFuelAssumptions
     recovery_attempts: int = Field(default=0, ge=0, le=MAX_RECOVERY_ATTEMPTS, strict=True)
     removed_stops: list[RemovedVisit] = Field(default_factory=list)
@@ -256,6 +266,9 @@ class TripPlanResponse(PlanningOutcomes):
             verified = self.combined_route_status == "verified"
             if verified != (details.verified_distance_km is not None):
                 raise ValueError("Only verified routes have a combined distance")
+            if (verified != (details.verified_duration_minutes is not None)
+                    or verified != (details.verified_geometry is not None)):
+                raise ValueError("Only verified routes have combined geometry and driving time")
             if (self.validation_status not in ("valid", "repaired")
                     or self.fuel_plan_status not in ("complete", "not_required")
                     or self.itinerary_status != "selected" or not self.itinerary.stops):

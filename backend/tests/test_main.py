@@ -21,6 +21,7 @@ from app.places import (
     OverpassUnavailableError,
 )
 from app.routing import (
+    OrderedRoute,
     RouteTableResult,
     RouteTableWaypoint,
     RoutingMalformedResponseError,
@@ -28,7 +29,12 @@ from app.routing import (
     UnsupportedLocationError,
 )
 from app.trip_planning import TripPlanningResult
-from app.schemas import ItineraryResult, ItineraryStop
+from app.schemas import CombinedRouteGeometry, ItineraryResult, ItineraryStop
+
+
+def measured_route(points, distances, seconds=30000):
+    geometry = CombinedRouteGeometry(type="LineString", coordinates=points)
+    return OrderedRoute(distances, seconds, geometry)
 
 
 GEOMETRY = {
@@ -568,9 +574,9 @@ async def test_api_uses_v3_database_returns_new_categories_and_preserves_fuel(
     monkeypatch.setattr(trip_planning, "discover_places", capture_discovered_counts)
 
     async def mock_ordered(coordinates):
-        return (20.0,) * (len(coordinates) - 1)
+        return measured_route(coordinates, (20.0,) * (len(coordinates) - 1))
 
-    monkeypatch.setattr(trip_planning, "get_ordered_route_distances", mock_ordered)
+    monkeypatch.setattr(trip_planning, "get_ordered_route", mock_ordered)
     monkeypatch.setattr(trip_planning, "get_route", mocked_route)
     monkeypatch.setattr(trip_planning, "get_route_table", mocked_table)
     monkeypatch.setenv(place_discovery.DATABASE_ENV, str(v3_path))
@@ -1062,20 +1068,29 @@ async def test_combined_api_and_snapshot_preserve_base_plan(client, monkeypatch,
         assert points[1:-1] == [(pump.longitude, pump.latitude), (cafe.longitude, cafe.latitude)]
         if last_leg is None:
             raise RoutingUnavailableError("private provider details")
-        return (40, 510, last_leg)
+        return measured_route(points, (40, 510, last_leg), 34500)
 
-    monkeypatch.setattr(trip_planning, "get_ordered_route_distances", ordered)
+    monkeypatch.setattr(trip_planning, "get_ordered_route", ordered)
     response = await client.post("/api/trip/plan", json=request_body(),
                                  headers={"X-TravelFree-Stage-Timings": "1"})
     assert response.status_code == 200
     assert "combined_route_assessment" in json.loads(response.headers["X-TravelFree-Stage-Timings"])
     data = response.json()
     assert data["combined_route_status"] == expected
+    assert data["route"]["geometry"] == GEOMETRY
+    assert data["route"]["duration_minutes"] == 500
     details = data["combined_route"]
     if expected == "not_assessed":
         assert details is None
     else:
         assert details["verified_distance_km"] == (890 if expected == "verified" else None)
+        assert details["verified_duration_minutes"] == (575 if expected == "verified" else None)
+        if expected == "verified":
+            assert details["verified_geometry"]["coordinates"][1:-1] == [
+                [pump.longitude, pump.latitude], [cafe.longitude, cafe.latitude],
+            ]
+        else:
+            assert details["verified_geometry"] is None
         assert details["recovery_attempts"] == 0 and not details["removed_stops"]
         assert details["fuel_assumptions"] == {
             "mileage_kmpl": 20, "tank_capacity_l": 50, "initial_fuel_l": 10,
@@ -1113,12 +1128,12 @@ async def test_combined_recovery_publishes_only_verified_visits_to_snapshot(clie
     async def ordered(points):
         assert points[1] == (pump.longitude, pump.latitude)
         if len(points) == 5:
-            return (40, 500, 10, 341)
+            return measured_route(points, (40, 500, 10, 341), 39000)
         assert points[2:-1] == [(b.longitude, b.latitude)]
-        return (40, 500, 349)
+        return measured_route(points, (40, 500, 349), 36000)
 
     monkeypatch.setattr(trip_planning, "get_route_table", table)
-    monkeypatch.setattr(trip_planning, "get_ordered_route_distances", ordered)
+    monkeypatch.setattr(trip_planning, "get_ordered_route", ordered)
     response = await client.post("/api/trip/plan", json=request_body())
     assert response.status_code == 200
     data = response.json()
@@ -1126,6 +1141,11 @@ async def test_combined_recovery_publishes_only_verified_visits_to_snapshot(clie
     assert data["combined_route_status"] == snapshot.combined_route_status == "verified"
     assert data["route"]["distance_km"] == 541
     assert data["combined_route"]["verified_distance_km"] == 889
+    assert data["combined_route"]["verified_duration_minutes"] == 600
+    assert data["combined_route"]["verified_geometry"]["coordinates"][1:-1] == [
+        [pump.longitude, pump.latitude], [b.longitude, b.latitude],
+    ]
+    assert snapshot.route_duration_minutes == data["route"]["duration_minutes"] == 500
     assert data["combined_route"]["recovery_attempts"] == 1
     assert data["combined_route"]["removed_stops"] == [{"stop_id": a.stop_id, "name": a.name}]
     assert data["validation_status"] == snapshot.validation_status == "repaired"
@@ -1156,10 +1176,10 @@ async def test_road_access_replacement_preserves_explorer_and_snapshot(client, m
     async def ordered(points):
         calls.append("ordered")
         assert points[1:-1] == [(p.longitude, p.latitude) for p in visits[1:]]
-        return (95,) * 6
+        return measured_route(points, (95,) * 6)
 
     monkeypatch.setattr(trip_planning, "get_route_table", table)
-    monkeypatch.setattr(trip_planning, "get_ordered_route_distances", ordered)
+    monkeypatch.setattr(trip_planning, "get_ordered_route", ordered)
     body = request_body()
     body["vehicle"]["current_fuel_l"] = 45
     response = await client.post("/api/trip/plan", json=body)
@@ -1185,11 +1205,24 @@ async def test_road_access_replacement_preserves_explorer_and_snapshot(client, m
     ((70000.3, 10000, 129999.7), True, "verified"),
     ((70000.3, 140000.7), True, "incomplete"),
     ((70000.3, 10000, 130000.7), True, "recovered"),
+    ((70000.3, 10000, 130000.7), True, "rejected_recovery"),
 ])
 async def test_osrm_decimal_metres_at_reserve_boundary(client, monkeypatch, metres, refill, expected):
     """Use raw OSRM metres through routing, replay, recovery and API serialization."""
-    visits = [place(i, .1 * i, "cafe") for i in range(1, len(metres))]
-    pump = place(3, .4)
+    from app import routing
+
+    # Synthetic north-south corridor with the reserve boundary at 210 km.
+    def position(km):
+        return routing._GEOD.fwd(72, 19, 180, km * 1000)[:2]
+
+    def candidate(i, km, category):
+        lon, lat = position(km)
+        return replace(place(i, 0, category), longitude=lon, latitude=lat)
+
+    monkeypatch.setitem(routing.LOCATIONS, "mumbai", position(0))
+    monkeypatch.setitem(routing.LOCATIONS, "panaji", position(541 if refill else 210))
+    visits = [candidate(i, sum(metres[:i]) / 1000, "cafe") for i in range(1, len(metres))]
+    pump = candidate(3, 210, "fuel")
     places = visits + ([pump] if refill else [])
     monkeypatch.setattr(trip_planning, "discover_places", lambda *_: _return(places))
     base_m = 541000 if refill else 200000
@@ -1208,16 +1241,22 @@ async def test_osrm_decimal_metres_at_reserve_boundary(client, monkeypatch, metr
                 durations=[[15000] * (len(points) - 1) for _ in points[:-1]],
             ))
         if len(points) == 2:
-            route = dict(geometry=GEOMETRY, distance=base_m, duration=30000)
+            route = dict(geometry=dict(type="LineString", coordinates=points), distance=base_m, duration=30000)
         else:
             ordered.append(points)
-            before = metres if len(ordered) == 1 else (70000.3, 139999.7)
+            before = metres
+            if len(ordered) > 1:
+                first = metres[0] if points[1] == ordered[0][1] else sum(metres[:2])
+                before = (first, round(210000 - first, 1))
             distances = before + ((331000,) if refill else ())
             assert len(points) == len(distances) + 1
             if refill:
                 assert points[-2] == [pump.longitude, pump.latitude]
-            route = dict(distance=sum(distances), duration=30000,
+            route = dict(distance=sum(distances), duration=1000 * len(distances),
+                         geometry=dict(type="LineString", coordinates=points),
                          legs=[dict(distance=m, duration=1000) for m in distances])
+            if expected == "rejected_recovery" and len(ordered) > 1:
+                route["geometry"]["coordinates"] = [points[0], [0, 0], *points[1:]]
         return httpx.Response(200, json=dict(code="Ok", routes=[route], waypoints=waypoints))
 
     transport = httpx.MockTransport(osrm)
@@ -1230,6 +1269,13 @@ async def test_osrm_decimal_metres_at_reserve_boundary(client, monkeypatch, metr
     assert response.status_code == 200
     data = response.json()
     details = data["combined_route"]
+    if expected == "rejected_recovery":
+        assert len(ordered) == 2 and data["combined_route_status"] == "incomplete"
+        assert details["verified_geometry"] is details["verified_duration_minutes"] is None
+        assert details["verified_distance_km"] is None and not details["removed_stops"]
+        assert [s["stop_id"] for s in data["itinerary"]["stops"]] == [v.stop_id for v in visits]
+        assert data["route"]["geometry"]["coordinates"] == [ordered[0][0], ordered[0][-1]]
+        return
     recovered = expected == "recovered"
     assert len(ordered) == (2 if recovered else 1)
     assert details["recovery_attempts"] == len(details["removed_stops"]) == int(recovered)
@@ -1238,5 +1284,8 @@ async def test_osrm_decimal_metres_at_reserve_boundary(client, monkeypatch, metr
     assert data["combined_route_status"] == ("verified" if recovered else expected)
     if expected == "incomplete":
         assert details["verified_distance_km"] is None
+        assert details["verified_duration_minutes"] is None and details["verified_geometry"] is None
     else:
         assert details["verified_distance_km"] == (541 if refill else 210)
+        assert details["verified_geometry"]["coordinates"] == ordered[-1]
+        assert details["verified_duration_minutes"] == (len(ordered[-1]) - 1) * 1000 / 60

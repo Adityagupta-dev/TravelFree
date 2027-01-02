@@ -7,8 +7,13 @@ import pytest
 from app import trip_planning
 from app.fuel import plan_fuel_stops
 from app.places import OSMPlace, OverpassMalformedResponseError, OverpassUnavailableError
-from app.routing import RoutingMalformedResponseError, RouteTableResult, RouteTableWaypoint, RoutingUnavailableError
-from app.schemas import TripPlanRequest
+from app.routing import OrderedRoute, RoutingMalformedResponseError, RouteTableResult, RouteTableWaypoint, RoutingUnavailableError
+from app.schemas import CombinedRouteGeometry, TripPlanRequest
+
+
+def measured_route(points, distances, seconds=30000):
+    geometry = CombinedRouteGeometry(type="LineString", coordinates=points)
+    return OrderedRoute(distances, seconds, geometry)
 
 
 GEOMETRY = {
@@ -118,9 +123,9 @@ def table_for_request(coordinates, sources, destinations, *, null_stations=(), n
 
 async def setup_mocks(monkeypatch, places, table_call=None):
     async def mock_ordered(coordinates):
-        return (20.0,) * (len(coordinates) - 1)
+        return measured_route(coordinates, (20.0,) * (len(coordinates) - 1))
 
-    monkeypatch.setattr(trip_planning, "get_ordered_route_distances", mock_ordered)
+    monkeypatch.setattr(trip_planning, "get_ordered_route", mock_ordered)
     monkeypatch.setattr(trip_planning, "get_route", lambda *_: _return(ROUTE))
     monkeypatch.setattr(trip_planning, "discover_places", lambda *_: _return(places))
 
@@ -913,9 +918,9 @@ async def test_combined_measurement_orders_visits_and_checks_reserve(monkeypatch
 
     async def measure(points):
         calls.append(points)
-        return legs
+        return measured_route(points, legs)
 
-    monkeypatch.setattr(trip_planning, "get_ordered_route_distances", measure)
+    monkeypatch.setattr(trip_planning, "get_ordered_route", measure)
     trip = request()
     trip.vehicle.current_fuel_l = 25  # 350 km before reserve, 850 km after refill
     result = await trip_planning.plan_trip(trip)
@@ -941,7 +946,7 @@ async def test_optional_measurement_outage_keeps_plan(monkeypatch, error):
     async def fail(points):
         raise error("private details")
 
-    monkeypatch.setattr(trip_planning, "get_ordered_route_distances", fail)
+    monkeypatch.setattr(trip_planning, "get_ordered_route", fail)
     result = await trip_planning.plan_trip(trip)
     assert baseline.combined.status == "verified"
     assert result.combined.status == "not_assessed"
@@ -961,7 +966,7 @@ async def test_combined_route_cancellation_and_bugs_propagate(monkeypatch, error
     async def fail(points):
         raise error()
 
-    monkeypatch.setattr(trip_planning, "get_ordered_route_distances", fail)
+    monkeypatch.setattr(trip_planning, "get_ordered_route", fail)
     with pytest.raises(error):
         await trip_planning.plan_trip(trip)
 
@@ -975,7 +980,7 @@ async def test_skip_unnecessary_combined_call(monkeypatch, fuel, current, with_v
     trip = request()
     trip.vehicle.current_fuel_l = current
     trip.vehicle.fuel_type = fuel
-    monkeypatch.setattr(trip_planning, "get_ordered_route_distances",
+    monkeypatch.setattr(trip_planning, "get_ordered_route",
                         lambda *_: pytest.fail("Unexpected OSRM combined call"))
     result = await trip_planning.plan_trip(trip)
     assert result.combined.status == "not_assessed"
@@ -992,7 +997,7 @@ async def test_combined_route_deadline_returns_original_plan(monkeypatch):
         started.set()
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(trip_planning, "get_ordered_route_distances", stalled)
+    monkeypatch.setattr(trip_planning, "get_ordered_route", stalled)
     monkeypatch.setattr(trip_planning, "TIMEOUT_SECONDS", 0.01)
     result = await asyncio.wait_for(trip_planning.plan_trip(trip), timeout=2)
     assert started.is_set() and result.combined.status == "not_assessed"
@@ -1012,9 +1017,10 @@ async def test_recovery_replays_each_new_failure_without_replacing_required_stat
     async def measure(points):
         calls.append(points[1:-1])
         # Fail at the pump, then at destination, then meet both reserves exactly.
-        return [(100, 251, 100, 100, 100), (350, 100, 100, 651), (350, 100, 750)][len(calls) - 1]
+        legs = [(100, 251, 100, 100, 100), (350, 100, 100, 651), (350, 100, 750)][len(calls) - 1]
+        return measured_route(points, legs, 36000 - len(calls) * 600)
 
-    monkeypatch.setattr(trip_planning, "get_ordered_route_distances", measure)
+    monkeypatch.setattr(trip_planning, "get_ordered_route", measure)
     result = await trip_planning.plan_trip(trip)
     assert calls == [[(p.longitude, p.latitude) for p in stops]
                      for stops in [(a, pump, b, c), (pump, b, c), (pump, c)]]
@@ -1023,6 +1029,8 @@ async def test_recovery_replays_each_new_failure_without_replacing_required_stat
     assert [(s.stop_id, s.sequence) for s in result.itinerary.stops] == [(c.stop_id, 1)]
     assert result.combined.details.recovery_attempts == 2
     assert result.combined.details.verified_distance_km == 1200
+    assert result.combined.details.verified_duration_minutes == 570
+    assert result.combined.details.verified_geometry.coordinates[1:-1] == calls[-1]
     assert [s.stop_id for s in result.combined.details.removed_stops] == [a.stop_id, b.stop_id]
     assert not any("below the fuel reserve" in w for w in result.warnings)
 
@@ -1043,7 +1051,7 @@ async def test_recovery_bounded_and_provisional_edits_never_leak(monkeypatch, fa
             if failure == "outage":
                 raise RoutingUnavailableError("private")
             if failure == "malformed":
-                return (1,)
+                return measured_route(points, (1,))
             if failure == "deadline":
                 await asyncio.sleep(1)
                 pytest.fail("Deadline ignored")
@@ -1051,9 +1059,9 @@ async def test_recovery_bounded_and_provisional_edits_never_leak(monkeypatch, fa
                 raise asyncio.CancelledError()
             if failure == "bug":
                 raise RuntimeError()
-        return (10,) * (len(points) - 2) + (751,)
+        return measured_route(points, (10,) * (len(points) - 2) + (751,))
 
-    monkeypatch.setattr(trip_planning, "get_ordered_route_distances", measure)
+    monkeypatch.setattr(trip_planning, "get_ordered_route", measure)
     if failure == "deadline":
         monkeypatch.setattr(trip_planning, "RECOVERY_TIMEOUT_SECONDS", 0.01)
     if failure in ("cancel", "bug"):
@@ -1067,6 +1075,8 @@ async def test_recovery_bounded_and_provisional_edits_never_leak(monkeypatch, fa
     assert result.combined.status == "incomplete"
     assert result.combined.failed_leg == ("node/5", "destination")
     assert result.combined.details.recovery_attempts == len(counts) - 1
+    assert result.combined.details.verified_geometry is None
+    assert result.combined.details.verified_duration_minutes is None
     assert result.combined.details.verified_distance_km is None
     assert result.combined.details.removed_stops == []
     assert any("below the fuel reserve" in w for w in result.warnings)
@@ -1084,9 +1094,9 @@ async def test_exact_reserve_does_not_trigger_recovery(monkeypatch):
 
     async def measure(points):
         calls.append(points)
-        return (8, 70, 222, 295)
+        return measured_route(points, (8, 70, 222, 295))
 
-    monkeypatch.setattr(trip_planning, "get_ordered_route_distances", measure)
+    monkeypatch.setattr(trip_planning, "get_ordered_route", measure)
     result = await trip_planning.plan_trip(trip)
     assert len(calls) == 1 and result.combined.status == "verified"
     assert result.combined.details.recovery_attempts == 0 and len(result.itinerary.stops) == 2
@@ -1115,11 +1125,11 @@ async def test_recovery_deadline_is_shared_across_both_attempts(monkeypatch, cap
             budgets[0].reschedule(asyncio.get_running_loop().time())
             await asyncio.sleep(0)
             pytest.fail("Original recovery deadline ignored")
-        return (10,) * (len(points) - 2) + (751,)
+        return measured_route(points, (10,) * (len(points) - 2) + (751,))
 
     monkeypatch.setattr(trip_planning, "RECOVERY_TIMEOUT_SECONDS", 7)
     monkeypatch.setattr(asyncio, "timeout", track)
-    monkeypatch.setattr(trip_planning, "get_ordered_route_distances", measure)
+    monkeypatch.setattr(trip_planning, "get_ordered_route", measure)
     with caplog.at_level(logging.INFO, logger=trip_planning.__name__):
         result = await trip_planning.plan_trip(trip)
     assert len(calls) == 3 and len(result.itinerary.stops) == 4
@@ -1128,7 +1138,8 @@ async def test_recovery_deadline_is_shared_across_both_attempts(monkeypatch, cap
 
 
 @pytest.mark.asyncio
-async def test_distant_recovery_snap_rolls_back_original_visits(monkeypatch, caplog):
+@pytest.mark.parametrize("failure", ["snap", "geometry", "duration", "initial_excursion"])
+async def test_invalid_ordered_route_preserves_original_visits(monkeypatch, caplog, failure):
     from app import routing
 
     await setup_mocks(monkeypatch, [categorized_place(i, i / 4, "cafe") for i in range(1, 4)])
@@ -1141,22 +1152,43 @@ async def test_distant_recovery_snap_rolls_back_original_visits(monkeypatch, cap
         points = [list(map(float, pair.split(","))) for pair in request.url.path.split("/")[-1].split(";")]
         calls.append(points)
         waypoints = [dict(location=p, distance=0) for p in points]
-        legs = [dict(distance=100000, duration=100) for _ in points[1:]]
-        if len(calls) == 1:
-            legs[-1]["distance"] = 751000
-        else:
+        legs = [dict(distance=routing._GEOD.inv(*a, *b)[2], duration=100)
+                for a, b in zip(points, points[1:])]
+        duration = 100 * len(legs)
+        geometry = dict(type="LineString", coordinates=points)
+        if failure == "initial_excursion":
+            geometry["coordinates"] = [points[0], [0, 0], *points[1:]]
+        elif len(calls) == 1:
+            # A measured out-and-back loop pushes the last leg beyond reserve.
+            turn = routing._GEOD.fwd(*points[-2], 90, 300000)[:2]
+            geometry["coordinates"] = [*points[:-1], turn, *points[-2:]]
+            legs[-1]["distance"] += 600000
+        elif failure == "snap":
             waypoints[1].update(distance=220)
+        elif failure == "geometry":
+            geometry["coordinates"] = [points[0], points[-1]]
+        else:
+            duration += 100
         return httpx.Response(200, json=dict(code="Ok", waypoints=waypoints, routes=[
-            dict(distance=sum(l["distance"] for l in legs), duration=400, legs=legs)]))
+            dict(distance=sum(leg["distance"] for leg in legs), duration=duration, legs=legs,
+                 geometry=geometry)]))
 
     client = httpx.AsyncClient
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=transport(respond), **kw))
-    monkeypatch.setattr(trip_planning, "get_ordered_route_distances", routing.get_ordered_route_distances)
+    monkeypatch.setattr(trip_planning, "get_ordered_route", routing.get_ordered_route)
     with caplog.at_level(logging.INFO, logger=trip_planning.__name__):
         result = await trip_planning.plan_trip(trip)
+    if failure == "initial_excursion":
+        assert len(calls) == 1 and len(result.itinerary.stops) == 3
+        assert result.route == ROUTE and result.combined.status == "not_assessed"
+        assert result.combined.details is None and result.fuel_plan.status == "not_required"
+        return
     assert len(calls) == 2 and len(result.itinerary.stops) == 3
+    assert result.route == ROUTE
     assert result.combined.status == "incomplete"
     assert result.combined.details.verified_distance_km is None
+    assert result.combined.details.verified_geometry is None
+    assert result.combined.details.verified_duration_minutes is None
     assert not result.combined.details.removed_stops
     assert "combined_recovery=measurement_unavailable" in caplog.text
 
@@ -1181,7 +1213,7 @@ async def test_missing_visit_snaps_keep_fuel_and_skip_ordered_request(monkeypatc
         ))
 
     monkeypatch.setattr(trip_planning, "get_route_table", table)
-    monkeypatch.setattr(trip_planning, "get_ordered_route_distances",
+    monkeypatch.setattr(trip_planning, "get_ordered_route",
                         lambda *_: pytest.fail("No unverified visits may reach ordered replay"))
     result = await trip_planning.plan_trip(trip)
     assert baseline.fuel_plan.status == "complete" and result.fuel_plan == baseline.fuel_plan

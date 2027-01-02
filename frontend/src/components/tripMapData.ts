@@ -1,4 +1,4 @@
-import type { ItineraryCategory, PlaceCategory, PlaceResult, TripPlanResponse } from '../types/api'
+import type { ItineraryCategory, PlaceCategory, PlaceResult, RouteResult, TripPlanResponse } from '../types/api'
 import type { ExplorerEntry } from './PlacesExplorer'
 import { placeCategoryOrder } from './placeCategories'
 
@@ -11,6 +11,20 @@ const placeCategories = placeCategoryOrder.filter(
 export function isValidLatLon(latitude: number, longitude: number) {
   return Number.isFinite(latitude) && latitude >= -90 && latitude <= 90
     && Number.isFinite(longitude) && longitude >= -180 && longitude <= 180
+}
+
+function verifiedDrive(trip: TripPlanResponse): RouteResult | null {
+  const details = trip.combined_route
+  if (trip.combined_route_status !== 'verified' || !details) return null
+  const { verified_geometry: geometry, verified_distance_km: distance, verified_duration_minutes: duration } = details
+  if (distance == null || !Number.isFinite(distance) || distance < 0
+    || duration == null || !Number.isFinite(duration) || duration < 0
+    || (duration === 0 && distance > 0.002)
+    || geometry?.type !== 'LineString' || !Array.isArray(geometry.coordinates)
+    || geometry.coordinates.length < 2 || !geometry.coordinates.every(point =>
+      Array.isArray(point) && point.length === 2 && isValidLatLon(point[1], point[0]))) return null
+
+  return { geometry, distance_km: distance, duration_minutes: duration }
 }
 
 export function prepareTripMapData(trip: TripPlanResponse) {
@@ -60,5 +74,5 @@ export function prepareTripMapData(trip: TripPlanResponse) {
   }
   for (const place of mappedPlaces) placeCounts[place.category] += 1
 
-  return { mappedPlaces, mappedFuelStops, explorerEntries, placeCounts }
+  return { mappedPlaces, mappedFuelStops, explorerEntries, placeCounts, drive: verifiedDrive(trip) }
 }

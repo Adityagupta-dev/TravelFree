@@ -119,8 +119,9 @@ flowchart TD
   prefers confirmed matches. It can recommend a station with unknown availability and flags the uncertainty.
 - **Optional refills.** The station must be reachable within the reserve policy. A simulated refill must
   preserve reserve through arrival and improve the remaining margin at the destination.
-- **Detours.** Each stop shows its individual detour relative to the base route. The displayed route,
-  fuel estimates and station arrival figures do not include all sightseeing detours.
+- **Detours.** Each stop shows its individual detour relative to the base route. When the combined
+  drive is verified, the map follows the selected visits and required refills in order. Otherwise
+  it shows the base route. Fuel tab estimates exclude sightseeing detours.
 - **Road access.** Before selecting visits, the planner checks the OSRM Table endpoints and both
   road positions for each candidate using the same distance checks as the ordered route below.
   The incoming and outgoing positions must agree. If a visit fails, the planner can select another
@@ -306,6 +307,7 @@ $trip = Invoke-RestMethod -Method Post -Uri "$baseUrl/api/trip/plan" `
   -ContentType "application/json" -Body $body
 
 $trip.route | Select-Object distance_km, duration_minutes
+$trip.combined_route | Select-Object verified_distance_km, verified_duration_minutes
 $trip.places_discovery_status
 $trip.fuel_analysis
 $trip.itinerary
@@ -328,12 +330,12 @@ from the base route, so an OSRM comparison can return a negative duration or dis
 | `itinerary_status` | `selected`, `no_candidates`, `no_eligible_stops` or `unavailable`. |
 | `validation_status` | `valid` means the returned recommendations passed their checks, even for a partial plan. `repaired` indicates a successful correction. `invalid` signals incomplete recovery. |
 | `combined_route_status` | `verified` means measured legs preserve reserve under the stated assumptions. `incomplete` means a measured leg violates reserve. `not_assessed` means the check was skipped or measurements were unavailable. |
-| `combined_route` | Null when unassessed. Otherwise includes fuel assumptions, the number of recovery measurements attempted and the IDs and names of visits actually removed. Only a verified route has a non-null `verified_distance_km`. |
+| `combined_route` | Null when unassessed. Otherwise includes fuel assumptions, recovery attempts and removed visits. Only verified routes include non-null `verified_distance_km`, `verified_duration_minutes` and `verified_geometry` (GeoJSON LineString). |
 
 Expand the fuel check in the results panel to see starting fuel, tank capacity, mileage, reserve
-and refill assumptions. The combined distance sums the final ordered driving legs. The map,
-`route.distance_km` and duration still describe the base route. Station arrival estimates exclude
-sightseeing detours.
+and refill assumptions. The combined distance sums the final ordered driving legs. The map line
+and driving time come from that same OSRM response, including after recovery. Driving time excludes
+time spent at stops. The original `route` still contains the base distance, duration and geometry.
 
 ### Request an explanation
 
